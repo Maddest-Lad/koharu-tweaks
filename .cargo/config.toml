@@ -1,2 +1,4 @@
+include = [{ path = "config.local.toml", optional = true }]
+
 [env]
 CARGO_WORKSPACE_DIR = { value = "", relative = true }
