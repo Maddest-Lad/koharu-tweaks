@@ -3,7 +3,7 @@
 import { commands, events, type Change, type Loading, type PageId } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
 
-import { useConversation } from './agent'
+import { closeConversation, receiveAgent, restoreConversation } from './agent'
 import { toHex } from './color'
 import i18n from './i18n'
 import {
@@ -60,11 +60,15 @@ export function hear(active: () => boolean): Promise<void> {
     listen(events.notice, (notice) =>
       toast.add({ type: 'info', title: i18n.t(`canvas.notice.${notice}`, { alt: altLabel }) }),
     ),
+    listen(events.agent, receiveAgent),
     listen(events.pipeline, receivePipeline),
     listen(events.download, receiveDownload),
     listen(events.chapter, receiveChapter),
   ])
-    .then(() => commands.getPipelineEvents())
+    .then(() => {
+      if (active()) void restoreConversation()
+      return commands.getPipelineEvents()
+    })
     .then((runs) => {
       if (active()) receiveRuns(runs)
     })
@@ -76,7 +80,7 @@ function receiveChapter(loading: Loading): void {
   if (loading.error) showError(i18n.t('reader.loadFailed'), loading.error)
 }
 
-/** Another project opened, or the open one closed: its selection and its conversation start empty,
+/** Another project opened, or the open one closed. Refresh its conversation and selection,
  * and no thumbnail is kept, since its pages' revisions aren't. A project told again, after changes
  * the interface missed, is read again, its thumbnails and the texts Story and Find list too, and its pages'
  * selection starts again from the page shown, as those changes may have taken selected pages away. */
@@ -84,9 +88,10 @@ function receiveProject(name: string | null): void {
   const previous = queryClient.getQueryData<ProjectView | null>(projectKey)
   const store = useKoharuStore.getState()
   store.selectPages([])
+  if (name === null || previous?.name !== name) closeConversation()
+  if (name !== null) void restoreConversation()
   if (previous?.name !== name) {
     store.selectLayers([])
-    useConversation.setState(useConversation.getInitialState())
     // A chapter loads only into the project that's open.
     useKoharuStore.setState({ loading: null })
     queryClient.removeQueries({ queryKey: thumbnailKey })

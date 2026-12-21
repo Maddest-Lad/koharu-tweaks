@@ -29,12 +29,14 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::{
     commands::{agent, import},
     events::{self, Event},
+    history::{Chat, History},
     library::Library,
     screen::{self, Screen},
 };
 
 pub struct App {
     pub library: Library,
+    pub history: History,
     pub renderer: Renderer,
     pub pipeline: Pipeline,
     pub screen: Screen,
@@ -71,9 +73,9 @@ pub struct Project {
     pub page: Option<PageId>,
     /// The page facing it, while the reader shows a two-page spread.
     pub facing: Option<FacingPage>,
-    pub conversation: Arc<tokio::sync::Mutex<agent::Conversation>>,
+    pub chat: Option<Arc<Chat>>,
     /// Dropping this guard requests a stop without aborting a pending write.
-    pub run: Option<(u64, tokio_util::sync::DropGuard)>,
+    pub run: Option<agent::Running>,
     /// An extension's chapter loading into it, which closing stops.
     pub loading: Option<AbortOnDropHandle<()>>,
     /// Shows and tells the session's changes.
@@ -81,9 +83,10 @@ pub struct Project {
 }
 
 impl App {
-    pub fn new(library: Library, renderer: Renderer, pipeline: Pipeline) -> Self {
+    pub fn new(library: Library, renderer: Renderer, pipeline: Pipeline, history: History) -> Self {
         Self {
             library,
+            history,
             renderer,
             screen: Screen::default(),
             pipeline,
@@ -246,7 +249,7 @@ impl App {
                 session,
                 page,
                 facing: None,
-                conversation: Default::default(),
+                chat: None,
                 run: None,
                 loading: None,
                 _relay: relay,
@@ -272,7 +275,11 @@ impl App {
         };
         self.pipeline.stop();
         self.screen.set_canvas(None);
-        if let Some(project) = project {
+        if let Some(mut project) = project {
+            project.run = None;
+            if let Err(error) = self.history.flush() {
+                tracing::warn!("agent history: {error:#}");
+            }
             self.pipeline.close(project.session.lock().id());
             self.emit(events::PROJECT, None);
             self.emit(events::PAGE, None);

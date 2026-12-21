@@ -38,14 +38,19 @@ export type AgentConfig = {
   reasoning?: string | null
 }
 
-/**
- *  What an agent run tells the panel: the agent's events as they come, then
- *  how it ended. A cancelled run tells nothing more.
- */
 export type AgentEvent =
+  | { type: 'sent'; prompt: string; model: string }
   | { type: 'event'; event: Event }
   | { type: 'completed'; answer: string }
   | { type: 'failed'; error: string }
+  | { type: 'stopped' }
+
+export type AgentUpdate = {
+  /**  Unique to this opening, including when the same file is reopened. */
+  session: string
+  entry: Entry
+  unsaved: string | null
+}
 
 export type Align = 'start' | 'center' | 'end' | 'justify'
 
@@ -246,6 +251,13 @@ export type CharStyle = {
   tracking?: number | null
 }
 
+export type ChatInfo = {
+  id: string
+  title: string | null
+  /**  Another location with this project ID, only if that file is gone. */
+  moved: string | null
+}
+
 /**  The app's theme colours the canvas draws with. */
 export type Colors = {
   /**  Around the page. */
@@ -372,6 +384,13 @@ export type Endpoint = {
   context_window?: number | null
 }
 
+export type Entry = {
+  seq: number
+  run: string
+  at: number
+  event: AgentEvent
+}
+
 /**  A command's failure, as its message with its causes. */
 export type Error = string
 
@@ -379,6 +398,7 @@ export type Error = string
 export type Event =
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
+  | { type: 'tool_input'; part: number; tool: string | null; delta: string }
   | { type: 'tool_started'; call: number; tool: string; arguments: Value }
   | {
       type: 'tool_finished'
@@ -1470,6 +1490,17 @@ export type Tool =
   /**  Photoshop's Rotate View: turns the view, not the page. */
   | 'rotate'
 
+export type Transcript = {
+  session: string
+  id: string
+  model: string | null
+  chats: ChatInfo[]
+  entries: Entry[]
+  live: string[]
+  older: boolean
+  through: number
+}
+
 /**  One transfer's whole state. */
 export type Transfer = {
   /**  The same for every state of one transfer. */
@@ -1620,13 +1651,22 @@ export const commands = {
     runner('get_pipeline_events', (options) =>
       invoke<PipelineEvent[]>('get_pipeline_events', {}, options),
     ),
-  /** Runs `prompt` on the open project, in its conversation, in place of the run going, and answers the run's id at once; `on_event` hears the run's events and how it ended. The model connects inside the run, so closing the project stops a connection as it stops a run. */
-  runAgent: (prompt: string, onEvent: Channel<AgentEvent>) =>
-    runner('run_agent', (options) => invoke<number>('run_agent', { prompt, onEvent }, options)),
-  stopAgent: (run: number) =>
-    runner('stop_agent', (options) => invoke<null>('stop_agent', { run }, options)),
-  /** Starts the open project's conversation over, as a chat app's new chat does: the run going stops, and the next run begins a new conversation. */
-  resetAgent: () => runner('reset_agent', (options) => invoke<null>('reset_agent', {}, options)),
+  runAgent: (session: string, prompt: string, model: string) =>
+    runner('run_agent', (options) =>
+      invoke<string>('run_agent', { session, prompt, model }, options),
+    ),
+  stopAgent: (session: string, run: string) =>
+    runner('stop_agent', (options) => invoke<null>('stop_agent', { session, run }, options)),
+  /** A read never connects to a provider. Only the first read for an open project needs to reconstruct the model's working context. */
+  getAgentHistory: (session: string | null, before: number | null) =>
+    runner('get_agent_history', (options) =>
+      invoke<Transcript | null>('get_agent_history', { session, before }, options),
+    ),
+  /** Select a previously saved chat or create one. Only publish the new conversation after its transaction and transcript read both succeed. */
+  selectAgentChat: (session: string, id: string | null) =>
+    runner('select_agent_chat', (options) =>
+      invoke<Transcript>('select_agent_chat', { session, id }, options),
+    ),
   getPreferences: () =>
     runner('get_preferences', (options) => invoke<Preferences>('get_preferences', {}, options)),
   /** Saves every section, hands each to its owner, and answers them as the file holds them now. */
@@ -1791,6 +1831,8 @@ export const events = {
     listen<Tool>('tool', (event) => handler(event.payload)),
   notice: (handler: (payload: Notice) => void): Promise<UnlistenFn> =>
     listen<Notice>('notice', (event) => handler(event.payload)),
+  agent: (handler: (payload: AgentUpdate) => void): Promise<UnlistenFn> =>
+    listen<AgentUpdate>('agent', (event) => handler(event.payload)),
   pipeline: (handler: (payload: PipelineEvent) => void): Promise<UnlistenFn> =>
     listen<PipelineEvent>('pipeline', (event) => handler(event.payload)),
   download: (handler: (payload: Transfer) => void): Promise<UnlistenFn> =>

@@ -6,6 +6,7 @@ mod commands;
 mod decoders;
 mod events;
 mod gallery;
+mod history;
 mod library;
 mod profile;
 mod screen;
@@ -81,7 +82,12 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
     );
 
     let pipeline = Pipeline::new(koharu_config::get::<PipelineConfig>()?);
-    let app = Arc::new(App::new(library, renderer, pipeline));
+    let app = Arc::new(App::new(
+        library,
+        renderer,
+        pipeline,
+        history::History::new(data.join("agent.sqlite3")),
+    ));
     koharu_sentry::set_screenshot({
         let screen = app.screen.clone();
         move || screen.screenshot()
@@ -178,7 +184,14 @@ pub fn run(context: tauri::Context<CefRuntime>, files: Vec<PathBuf>) -> Result<(
                 RunEvent::Opened { urls } => tauri
                     .state::<Arc<App>>()
                     .opened(urls.iter().filter_map(|url| url.to_file_path().ok())),
-                RunEvent::Exit => tauri.state::<Arc<App>>().let_go_of_clipboard(),
+                RunEvent::Exit => {
+                    let app = tauri.state::<Arc<App>>();
+                    app.close();
+                    if let Err(error) = app.history.flush() {
+                        tracing::warn!("agent history: {error:#}");
+                    }
+                    app.let_go_of_clipboard();
+                }
                 _ => {}
             }
         });

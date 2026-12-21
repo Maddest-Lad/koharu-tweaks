@@ -48,6 +48,7 @@ rfd = { workspace = true }
 reqwest = { workspace = true }
 rig-agent = { workspace = true }
 rig-core = { workspace = true }
+rusqlite = { workspace = true }
 sanitize-filename = { workspace = true }
 schemars = { workspace = true }
 sentry = { workspace = true }
@@ -87,3 +88,6 @@ x11rb = { workspace = true }
 block2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

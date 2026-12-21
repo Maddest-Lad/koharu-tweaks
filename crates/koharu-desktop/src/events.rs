@@ -72,6 +72,7 @@ pub const BRUSH_DIAMETER: Event<f64> = Event::new("brush_diameter");
 /// tool.
 pub const TOOL: Event<Tool> = Event::new("tool");
 pub const NOTICE: Event<Notice> = Event::new("notice");
+pub const AGENT: Event<crate::history::AgentUpdate> = Event::new("agent");
 pub const PIPELINE: Event<PipelineEvent> = Event::new("pipeline");
 /// A model or font file's download, as it goes.
 pub const DOWNLOAD: Event<Transfer> = Event::new("download");
@@ -94,6 +95,7 @@ pub fn bindings(types: &mut Types) -> Vec<(&'static str, DataType)> {
         BRUSH_DIAMETER.binding(types),
         TOOL.binding(types),
         NOTICE.binding(types),
+        AGENT.binding(types),
         PIPELINE.binding(types),
         DOWNLOAD.binding(types),
         CHAPTER.binding(types),

@@ -1,35 +1,29 @@
-//! The agent panel: the in-app agent's run on the open project, one at a
-//! time, in the project's conversation, both of which close with it. Its
-//! settings are the preferences' `[agent]`.
+//! Agent requests belong to the selected local chat. The desktop owns the
+//! stream and its receipts even while the panel is closed or reconnecting.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use koharu_agent::{Agent, AgentConfig, Tools};
 use koharu_llm::{Context, Size};
+use koharu_scene::Uuid;
 use rig_agent::tool::ToolSet;
 use rig_core::{
     completion::{Message, Usage},
     driver::DynModel,
     operation::Completion,
 };
-use serde::Serialize;
-use specta::Type;
-use tauri::{State, ipc::Channel};
-use tokio_util::sync::CancellationToken;
+use tauri::State;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument as _;
 
 use super::{Result, export::Export, import::Import};
-use crate::app::App;
+use crate::{
+    app::App,
+    events,
+    history::{AgentEvent, Key, Open, Transcript},
+};
 
-/// The agent's runs, numbered in the order they started.
-static RUNS: AtomicU64 = AtomicU64::new(0);
-
-/// The tools the in-app agent and the MCP server call: the agent's own, and
-/// the app's import and export.
 pub(crate) fn toolset() -> ToolSet {
     let mut toolset = Tools::toolset();
     toolset.add_tool(Import);
@@ -39,68 +33,137 @@ pub(crate) fn toolset() -> ToolSet {
 
 #[derive(Default)]
 pub(crate) struct Conversation {
-    context: Context,
-    connection: Option<(String, DynModel<Completion>)>,
+    pub context: Context,
+    pub connection: Option<(String, DynModel<Completion>)>,
 }
 
-/// What an agent run tells the panel: the agent's events as they come, then
-/// how it ended. A cancelled run tells nothing more.
-#[derive(Clone, Debug, Serialize, Type)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AgentEvent {
-    Event { event: koharu_agent::Event },
-    Completed { answer: String },
-    Failed { error: String },
+pub(crate) struct Running {
+    id: String,
+    stop: CancellationToken,
+    _guard: DropGuard,
 }
 
-/// Runs `prompt` on the open project, in its conversation, in place of the
-/// run going, and answers the run's id at once; `on_event` hears the run's
-/// events and how it ended. The model connects inside the run, so closing
-/// the project stops a connection as it stops a run.
+/// A read never connects to a provider. Only the first read for an open
+/// project needs to reconstruct the model's working context.
+#[tauri::command]
+#[specta::specta]
+pub fn get_agent_history(
+    app: State<'_, Arc<App>>,
+    session: Option<String>,
+    before: Option<i64>,
+) -> Result<Option<Transcript>> {
+    let mut project = app.project.lock();
+    let Some(project) = project.as_mut() else {
+        return Ok(None);
+    };
+    if let Some(chat) = &project.chat {
+        if session
+            .as_ref()
+            .is_some_and(|session| session != &chat.session)
+        {
+            return Ok(None);
+        }
+        return Ok(Some(app.history.read(chat, before)?));
+    }
+    if session.is_some() {
+        return Ok(None);
+    }
+    let key = Key::of(&project.session.lock())?;
+    let (chat, snapshot) = app.history.open(key, Open::Current)?;
+    project.chat = Some(chat);
+    Ok(Some(snapshot))
+}
+
+/// Select a previously saved chat or create one. Only publish the new
+/// conversation after its transaction and transcript read both succeed.
+#[tauri::command]
+#[specta::specta]
+pub fn select_agent_chat(
+    app: State<'_, Arc<App>>,
+    session: String,
+    id: Option<String>,
+) -> Result<Transcript> {
+    let mut project = app.project.lock();
+    let project = project.as_mut().context("no project is open")?;
+    project
+        .chat
+        .as_ref()
+        .filter(|chat| chat.session == session && project.run.is_none())
+        .context("the chat changed or is still working")?;
+    let key = Key::of(&project.session.lock())?;
+    let (chat, snapshot) = app.history.open(key, id.map_or(Open::New, Open::Select))?;
+    project.chat = Some(chat);
+    Ok(snapshot)
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn run_agent(
     app: State<'_, Arc<App>>,
+    session: String,
     prompt: String,
-    on_event: Channel<AgentEvent>,
-) -> Result<u64> {
-    let id = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
+    model: String,
+) -> Result<String> {
     let mut project = app.project.lock();
     let project = project.as_mut().context("no project is open")?;
-    let running = Arc::clone(&app);
-    let conversation = Arc::clone(&project.conversation);
+    let chat = project
+        .chat
+        .as_ref()
+        .filter(|chat| chat.session == session && project.run.is_none())
+        .cloned()
+        .context("the chat changed or is still working")?;
+    let id = Uuid::now_v7().to_string();
+    let sent = app.history.record(
+        &chat,
+        &id,
+        AgentEvent::Sent {
+            prompt: prompt.clone(),
+            model: model.clone(),
+        },
+        None,
+    );
+    let through = sent.entry.seq;
+    let saved = sent.unsaved.is_none();
+    app.emit(events::AGENT, sent);
     let tools = app.tools(project);
     let stop = CancellationToken::new();
-    project.run = Some((id, stop.clone().drop_guard()));
+    project.run = Some(Running {
+        id: id.clone(),
+        stop: stop.clone(),
+        _guard: stop.clone().drop_guard(),
+    });
     let span = tracing::info_span!("agent run", sentry.op = "agent.run", id);
+    let running = Arc::clone(&app);
+    let run = id.clone();
     tokio::spawn(
         async move {
-            let events = on_event.clone();
-            let mut chat = conversation.lock().await;
+            let mut work = chat.work.lock().await;
             let result = async {
                 let connected = async {
+                    ensure!(saved, "the prompt couldn't be saved");
                     let config: AgentConfig = koharu_config::get()?;
-                    let model = config
-                        .model
-                        .clone()
-                        .context("no agent model is set in the preferences")?;
-                    if let Some((name, connected)) = &chat.connection
+                    ensure!(
+                        config.model.as_ref() == Some(&model),
+                        "the selected model changed before sending"
+                    );
+                    if let Some((name, connected)) = &work.connection
                         && name == &model
                     {
                         return anyhow::Ok((config, connected.clone()));
                     }
                     let connected = koharu_llm::connect(&model, Size::AGENT).await?;
-                    chat.connection = Some((model, connected.clone()));
+                    work.connection = Some((model, connected.clone()));
                     Ok((config, connected))
                 };
                 let connection = tokio::select! {
+                    biased;
                     _ = stop.cancelled() => Err(anyhow::anyhow!("interrupted")),
                     result = connected => result,
                 };
                 let (config, connected) = match connection {
                     Ok(value) => value,
                     Err(error) => {
-                        chat.context.record([(
+                        work.context.record([(
                             vec![
                                 Message::user(prompt),
                                 Message::assistant("[Interrupted before generation.]"),
@@ -110,28 +173,45 @@ pub async fn run_agent(
                         return Err(error);
                     }
                 };
-                let mut agent = Agent::new(tools, toolset(), connected, chat.context.clone());
+                let mut agent = Agent::new(tools, toolset(), connected, work.context.clone());
                 agent.set_config(config);
+                let owner = running.clone();
+                let target = chat.clone();
+                let turn = run.clone();
+                let cancel = stop.clone();
                 let result = agent
-                    .run(&prompt, stop, move |event| {
-                        let _ = events.send(AgentEvent::Event { event });
+                    .run(&prompt, stop.clone(), move |event| {
+                        let update =
+                            owner
+                                .history
+                                .record(&target, &turn, AgentEvent::Event { event }, None);
+                        if update.unsaved.is_some() {
+                            cancel.cancel();
+                        }
+                        owner.emit(events::AGENT, update);
                     })
                     .await;
-                chat.context = agent.context().clone();
+                work.context = agent.context().clone();
                 result
             }
             .await;
-            let _ = on_event.send(match result {
+            let end = match result {
                 Ok(answer) => AgentEvent::Completed { answer },
+                Err(_) if stop.is_cancelled() => AgentEvent::Stopped,
                 Err(error) => AgentEvent::Failed {
                     error: format!("{error:#}"),
                 },
-            });
+            };
+            let update =
+                running
+                    .history
+                    .record(&chat, &run, end, Some((through, work.context.clone())));
             if let Some(project) = running.project.lock().as_mut()
-                && project.run.as_ref().is_some_and(|(going, _)| *going == id)
+                && project.run.as_ref().is_some_and(|active| active.id == run)
             {
                 project.run = None;
             }
+            running.emit(events::AGENT, update);
         }
         .instrument(span),
     );
@@ -140,21 +220,15 @@ pub async fn run_agent(
 
 #[tauri::command]
 #[specta::specta]
-pub fn stop_agent(app: State<'_, Arc<App>>, run: u64) {
-    if let Some(project) = app.project.lock().as_mut()
-        && project.run.as_ref().is_some_and(|(going, _)| *going == run)
+pub fn stop_agent(app: State<'_, Arc<App>>, session: String, run: String) {
+    if let Some(project) = app.project.lock().as_ref()
+        && project
+            .chat
+            .as_ref()
+            .is_some_and(|chat| chat.session == session)
+        && let Some(active) = &project.run
+        && active.id == run
     {
-        project.run = None;
-    }
-}
-
-/// Starts the open project's conversation over, as a chat app's new chat
-/// does: the run going stops, and the next run begins a new conversation.
-#[tauri::command]
-#[specta::specta]
-pub fn reset_agent(app: State<'_, Arc<App>>) {
-    if let Some(project) = app.project.lock().as_mut() {
-        project.run = None;
-        project.conversation = Default::default();
+        active.stop.cancel();
     }
 }

@@ -78,6 +78,11 @@ pub enum Event {
     Reasoning {
         delta: String,
     },
+    ToolInput {
+        part: usize,
+        tool: Option<String>,
+        delta: String,
+    },
     ToolStarted {
         call: u64,
         tool: String,
@@ -313,6 +318,23 @@ impl Agent {
                     text,
                     ..
                 })) => (execution.events)(Event::Reasoning { delta: text }),
+                MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Start {
+                    part,
+                    name: Some(name),
+                    ..
+                })) => (execution.events)(Event::ToolInput {
+                    part: part.index(),
+                    tool: Some(name.as_str().to_owned()),
+                    delta: String::new(),
+                }),
+                MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Arguments {
+                    part,
+                    json,
+                })) => (execution.events)(Event::ToolInput {
+                    part: part.index(),
+                    tool: None,
+                    delta: json,
+                }),
                 // Every call tells its usage here, one rig asks again for
                 // included, which finishes no turn.
                 MultiTurnStreamItem::CompletionCall(call) => run.lock().await.usage = call.usage,
@@ -396,7 +418,8 @@ impl AgentHook for Calls {
                     let value = output
                         .as_json()
                         .cloned()
-                        .or_else(|| output.as_text().map(Value::from));
+                        .or_else(|| output.as_text().map(Value::from))
+                        .or_else(|| serde_json::to_value(output).ok());
                     (
                         value,
                         result.error().map(|error| error.message().to_owned()),
@@ -606,9 +629,13 @@ mod tests {
         assert_eq!(model.request_count(), 2);
         // The tool found the project in its context and answered.
         let events = events.lock().unwrap_or_else(PoisonError::into_inner);
+        let calls: Vec<_> = events
+            .iter()
+            .filter(|event| !matches!(event, Event::ToolInput { .. }))
+            .collect();
         assert!(
             matches!(
-                events.as_slice(),
+                calls.as_slice(),
                 [Event::ToolStarted { tool, .. }, Event::ToolFinished { error: None, .. }, ..]
                     if tool == "get_page"
             ),

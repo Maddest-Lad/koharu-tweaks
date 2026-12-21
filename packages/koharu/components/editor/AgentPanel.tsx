@@ -1,19 +1,28 @@
 'use client'
 
 import { useMutation } from '@tanstack/react-query'
-import { Channel } from '@tauri-apps/api/core'
-import { ArrowUp, Bot, Check, ChevronDown, ChevronRight, Square, SquarePen, X } from 'lucide-react'
+import {
+  ArrowUp,
+  Bot,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  History,
+  Square,
+  SquarePen,
+  X,
+} from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
 import { Markdown } from '@/components/controls/Markdown'
 import { ModelPicker } from '@/components/controls/ModelPicker'
-import { useConversation, type Part, type Turn } from '@/lib/agent'
+import { loadEarlier, restoreConversation, useConversation, type Turn } from '@/lib/agent'
 import { modelName, REASONING } from '@/lib/models'
 import { send, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { commands, type AgentConfig, type AgentEvent, type Event } from '@koharu/ipc/protocol'
+import { commands, type AgentConfig } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
@@ -32,23 +41,32 @@ import { cn } from '@koharu/ui/lib/utils'
  * tool calls folded beside them, and a composer holding the model, its reasoning, and New chat. */
 export function AgentPanel() {
   const { t } = useTranslation()
-  const { turns, prompt, running } = useConversation()
+  const {
+    turns,
+    prompt,
+    session,
+    chats,
+    id,
+    older,
+    loading,
+    submitting,
+    unsaved,
+    model: previousModel,
+  } = useConversation()
+  const [history, setHistory] = useState(false)
   const shown = useKoharuStore((state) => state.panel === 'agent')
   const [choosing, setChoosing] = useState(false)
-  const busy = turns.some((turn) => turn.role === 'assistant' && turn.state === 'running')
+  const running = turns.findLast(
+    (turn) => turn.role === 'assistant' && turn.state === 'running',
+  )?.id
+  const busy = !!running || submitting
   const models = (useModels().data ?? []).filter((model) => model.tools)
   const preferences = usePreferences().data
   const save = useSavePreferences()
   const list = useRef<HTMLDivElement>(null)
   // Whether the transcript follows what arrives: until the user scrolls up from its end.
   const following = useRef(true)
-  const reset = useMutation({
-    mutationFn: () => commands.resetAgent(),
-    onSettled: () => {
-      useConversation.setState({ turns: [] })
-      following.current = true
-    },
-  })
+  const earlier = useMutation({ mutationFn: loadEarlier })
 
   // Hidden behind another tab it has nowhere to scroll, so it catches up once shown.
   useEffect(() => {
@@ -84,12 +102,25 @@ export function AgentPanel() {
         }}
       >
         {turns.length ? (
-          <div className='grid gap-4 pb-3'>
+          <div className='grid min-w-0 gap-4 pb-3'>
+            {older && (
+              <Button
+                size='sm'
+                variant='ghost'
+                disabled={earlier.isPending}
+                onClick={() => {
+                  following.current = false
+                  earlier.mutate()
+                }}
+              >
+                {t('agent.earlier')}
+              </Button>
+            )}
             {turns.map((turn) =>
               turn.role === 'user' ? (
                 <div
                   key={turn.id}
-                  className='ml-auto max-w-[85%] rounded-2xl bg-muted px-3 py-2 text-xs leading-5 whitespace-pre-wrap select-text'
+                  className='ml-auto max-w-[85%] min-w-0 rounded-2xl bg-muted px-3 py-2 text-xs leading-5 wrap-anywhere whitespace-pre-wrap select-text'
                 >
                   {turn.text}
                 </div>
@@ -112,6 +143,26 @@ export function AgentPanel() {
       </ScrollArea>
 
       <div className='shrink-0 p-2.5'>
+        {unsaved && (
+          <div role='alert' className='mb-2 text-[11px] text-destructive'>
+            <p className='wrap-anywhere'>
+              {t('agent.historyError')} {unsaved}
+            </p>
+            <Button
+              size='sm'
+              variant='ghost'
+              disabled={loading}
+              onClick={() => void restoreConversation()}
+            >
+              {t('agent.retry')}
+            </Button>
+          </div>
+        )}
+        {model && previousModel && model !== previousModel && (
+          <p className='mb-2 text-[11px] wrap-anywhere text-muted-foreground'>
+            {t('agent.providerChange', { model: previousModel, next: model })}
+          </p>
+        )}
         <div className='rounded-2xl border border-input bg-background p-2 shadow-xs transition-colors focus-within:border-ring'>
           <Textarea
             id='agent-message'
@@ -172,6 +223,44 @@ export function AgentPanel() {
               }
             />
             <div className='ml-auto flex shrink-0 items-center gap-1'>
+              <Popover open={history} onOpenChange={setHistory}>
+                <PopoverTrigger
+                  type='button'
+                  aria-label={t('agent.history')}
+                  disabled={busy || loading || !session}
+                  className='grid size-7 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50'
+                >
+                  <History className='size-3.5' />
+                </PopoverTrigger>
+                <PopoverContent side='top' align='end' sideOffset={6} className='w-64 gap-0 p-1'>
+                  <ScrollArea className='max-h-64'>
+                    {chats.map((chat) => (
+                      <Button
+                        key={chat.id}
+                        variant='ghost'
+                        size='sm'
+                        disabled={id === chat.id}
+                        title={chat.title ?? t('agent.newChat')}
+                        className='h-auto min-h-8 w-full justify-start gap-1.5 overflow-hidden py-1.5 text-left'
+                        onClick={() => select(chat.id)}
+                      >
+                        <div className='min-w-0 flex-1'>
+                          <p className='truncate text-xs'>{chat.title ?? t('agent.newChat')}</p>
+                          {chat.moved && (
+                            <p
+                              title={chat.moved}
+                              className='truncate text-[10px] text-muted-foreground'
+                            >
+                              {t('agent.moved')} · {chat.moved}
+                            </p>
+                          )}
+                        </div>
+                        {chat.id === id && <Check className='size-3.5 shrink-0' />}
+                      </Button>
+                    ))}
+                  </ScrollArea>
+                </PopoverContent>
+              </Popover>
               <Tooltip>
                 <TooltipTrigger
                   render={
@@ -180,9 +269,9 @@ export function AgentPanel() {
                       variant='ghost'
                       size='icon-sm'
                       aria-label={t('agent.newChat')}
-                      disabled={busy || turns.length === 0 || reset.isPending}
+                      disabled={busy || !session || loading || turns.length === 0}
                       className='size-7 rounded-full text-muted-foreground hover:text-foreground'
-                      onClick={() => reset.mutate()}
+                      onClick={() => select(null)}
                     />
                   }
                 >
@@ -205,7 +294,7 @@ export function AgentPanel() {
                   type='button'
                   size='icon-sm'
                   aria-label={t('agent.send')}
-                  disabled={!prompt.trim() || !model}
+                  disabled={!prompt.trim() || !model || !session || loading || !!unsaved}
                   className='size-7 rounded-full'
                   onClick={() => void submit()}
                 >
@@ -223,127 +312,34 @@ export function AgentPanel() {
     if (preferences) save.mutate({ ...preferences, agent })
   }
 
+  function select(id: string | null) {
+    setHistory(false)
+    following.current = true
+    void restoreConversation(id)
+  }
+
   function cancel() {
-    if (running !== null) send(commands.stopAgent, running)
-    useConversation.setState(({ turns }) => ({
-      // A cancelled run tells nothing more.
-      running: null,
-      turns: turns.map((turn) =>
-        turn.role === 'assistant' && turn.state === 'running'
-          ? { ...turn, parts: settle(turn.parts), state: 'cancelled' }
-          : turn,
-      ),
-    }))
+    if (session && running) send(commands.stopAgent, session, running)
   }
 
   async function submit() {
     const message = prompt.trim()
-    if (!message || busy || !model) return
-    const assistant = crypto.randomUUID()
+    if (!message || busy || !model || !session || loading || unsaved) return
     following.current = true
-    useConversation.setState(({ turns }) => ({
-      prompt: '',
-      turns: [
-        ...turns,
-        { id: crypto.randomUUID(), role: 'user', text: message },
-        { id: assistant, role: 'assistant', parts: [], state: 'running' },
-      ],
-    }))
-    // A run can end before its id arrives.
-    let settled = false
-
-    const channel = new Channel<AgentEvent>()
-    channel.onmessage = (update) => {
-      if (update.type === 'event') {
-        updateAssistant((turn) => ({ ...turn, parts: told(turn.parts, update.event) }))
-        return
-      }
-      settled = true
-      useConversation.setState({ running: null })
-      updateAssistant((turn) =>
-        update.type === 'completed'
-          ? {
-              ...turn,
-              // A provider that doesn't stream tells its answer only at the end.
-              parts: turn.parts.some((part) => part.type === 'text')
-                ? settle(turn.parts)
-                : [...settle(turn.parts), { type: 'text', text: update.answer }],
-              state: 'done',
-            }
-          : { ...turn, parts: settle(turn.parts), state: 'failed', error: update.error },
-      )
-    }
+    useConversation.setState({ submitting: true, prompt: '' })
     try {
-      const run = await commands.runAgent(message, channel)
-      if (!settled) useConversation.setState({ running: run })
+      await commands.runAgent(session, message, model)
     } catch (error) {
-      updateAssistant((turn) => ({
-        ...turn,
-        parts: settle(turn.parts),
-        state: 'failed',
-        error: error instanceof Error ? error.message : t('agent.failed'),
-      }))
-      useConversation.setState({ running: null })
-    }
-
-    function updateAssistant(
-      update: (turn: Extract<Turn, { role: 'assistant' }>) => Extract<Turn, { role: 'assistant' }>,
-    ) {
-      useConversation.setState(({ turns }) => ({
-        turns: turns.map((turn) =>
-          turn.id === assistant && turn.role === 'assistant' && turn.state === 'running'
-            ? update(turn)
-            : turn,
-        ),
-      }))
-    }
-  }
-}
-
-/** `parts` with `event` told: text and reasoning run on in their part, and a tool's end settles
- * its call. Text or a tool ends the thinking before it. */
-function told(parts: Part[], event: Event): Part[] {
-  const last = parts.at(-1)
-  switch (event.type) {
-    case 'text':
-      return last?.type === 'text'
-        ? [...parts.slice(0, -1), { ...last, text: last.text + event.delta }]
-        : [...settle(parts), { type: 'text', text: event.delta }]
-    case 'reasoning':
-      return last?.type === 'thinking' && last.ended === null
-        ? [...parts.slice(0, -1), { ...last, text: last.text + event.delta }]
-        : [...parts, { type: 'thinking', text: event.delta, started: Date.now(), ended: null }]
-    case 'tool_started':
-      return [
-        ...settle(parts),
-        {
-          type: 'tool',
-          tool: event.tool,
-          arguments: event.arguments,
-          state: 'running',
-          error: null,
-        },
-      ]
-    case 'tool_finished': {
-      const at = parts.findLastIndex(
-        (part) => part.type === 'tool' && part.tool === event.tool && part.state === 'running',
+      useConversation.setState((state) =>
+        state.session === session
+          ? { prompt: state.prompt || message, unsaved: String(error) }
+          : state,
       )
-      return at < 0
-        ? parts
-        : parts.map((part, index) =>
-            index === at && part.type === 'tool'
-              ? { ...part, state: event.error ? 'failed' : 'done', error: event.error }
-              : part,
-          )
+    } finally {
+      if (useConversation.getState().session === session)
+        useConversation.setState({ submitting: false })
     }
   }
-}
-
-/** `parts` with their thinking ended, as when the run moves on from it or ends. */
-function settle(parts: Part[]): Part[] {
-  return parts.map((part) =>
-    part.type === 'thinking' && part.ended === null ? { ...part, ended: Date.now() } : part,
-  )
 }
 
 /** The agent's turn: its parts in order, then how it ended when not with its answer. */
@@ -396,13 +392,23 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
                 ? 'agent.using'
                 : part.state === 'done'
                   ? 'agent.used'
-                  : 'agent.toolFailed',
+                  : part.state === 'cancelled'
+                    ? 'agent.toolInterrupted'
+                    : 'agent.toolFailed',
               { tool: part.tool },
             )}
           >
             <pre className='max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-[10px] leading-4 whitespace-pre-wrap text-muted-foreground select-text'>
               {JSON.stringify(part.arguments, null, 2)}
             </pre>
+            {part.result != null && (
+              <details className='mt-1 text-[10px] text-muted-foreground'>
+                <summary className='cursor-pointer'>{t('agent.result')}</summary>
+                <pre className='max-h-52 overflow-auto rounded-md bg-muted p-2 wrap-anywhere whitespace-pre-wrap select-text'>
+                  {JSON.stringify(part.result, null, 2)}
+                </pre>
+              </details>
+            )}
             {part.error && (
               <p className='mt-1 text-[11px] leading-4 text-destructive select-text'>
                 {part.error}
