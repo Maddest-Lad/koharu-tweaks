@@ -42,12 +42,13 @@ use crate::{Tools, tools::refusal};
 /// tools and the project document, which Koharu owns.
 const PROMPT: &str = indoc! {"
     You are Koharu Agent, operating a manga translation project inside Koharu.
-    The project's state when the request began is the JSON file with id project; tool results report changes since.
+    The JSON file with id project describes the current state and task. Use it to resume unfinished work.
     Use the provided tools whenever the user asks to inspect or change the project. Never claim a change succeeded unless its tool result says it succeeded.
     All project changes are revisioned and reversible. Do not ask for permission. Continue using tools until the request is complete or cannot be completed.
     The task holds the original selection. Continue within its scope across messages, including after interruption. Only when the user redirects the task, use get_project with scope selection or page for the latest selection_at_send, chapter for all, or range for specified pages. Never retarget just because the displayed page changed.
     Read before editing. If the editor changed text, reread it and reconsider the current wording before proposing another edit. Report missing targets.
     For chapter or range review, use get_texts first. Follow next cursors until null. Missing translations are null. Standalone text is lettering, not a translation. Use view only for visual context.
+    For a range assignment set its scope with get_project. After reviewing all relevant text on each page, use mark_reviewed to record complete ranges, including pages needing no edits. On a changed instruction use get_project with reconsider for just the affected ranges. Resume with remaining pages. Reread changed targets and leave confirmed edits alone unless asked.
     Skip pending blocks. Work on other targets first, then finish your reply. Koharu waits for outstanding translations and returns released text for review in this turn. Report issues. Do not poll or stop background jobs unless asked.
     In the built-in panel, use the short references returned by tools. p12 names a page, b47 a block, l9 another layer. Page numbers are positions and can change. Do not invent identifiers. Preserve artwork and existing authored content unless the user asks to change them."};
 
@@ -81,6 +82,9 @@ pub enum Event {
     },
     Reasoning {
         delta: String,
+    },
+    Revisited {
+        blocks: Value,
     },
     ToolInput {
         part: usize,
@@ -279,14 +283,6 @@ impl Agent {
             .build()
             .prompt(Message::user(prompt))
             .history(history)
-            // rig sends the document ahead of the history with each of the
-            // run's requests and keeps it out of the history, so the model
-            // sees only the project's latest state.
-            .document(Document {
-                id: "project".to_owned(),
-                text: self.tools.context().map_err(Failure::Other)?.to_string(),
-                additional_props: Default::default(),
-            })
             .tool_context(self.tools.tool_context().with_scope(execution.clone()))
             .tool_concurrency(1)
             // rig always has a limit, and its default of one ends a run at its
@@ -621,6 +617,17 @@ impl AgentHook for Window {
         }
         let mut patch = RequestPatch::new();
         patch.history = Some(run.context.messages().to_vec());
+        // The live assignment remains outside compactable history. Rig
+        // applies this document only to the request being prepared.
+        let project = match self.tools.context() {
+            Ok(project) => project,
+            Err(e) => return CompletionCallAction::stop(e.to_string()),
+        };
+        patch.extra_context.push(Document {
+            id: "project".to_owned(),
+            text: project.to_string(),
+            additional_props: Default::default(),
+        });
         CompletionCallAction::patch(patch)
     }
 
@@ -641,6 +648,9 @@ impl AgentHook for Window {
         {
             match self.tools.revisit(&self.execution.stop).await {
                 Ok(Some(rows)) => {
+                    (self.execution.events)(Event::Revisited {
+                        blocks: rows.clone(),
+                    });
                     return ModelTurnAction::retry_with_feedback(format!(
                         "Revisit these deferred blocks using current project data. Report missing or failed translations. Do not rerun a job.\n{rows}"
                     ));
@@ -978,13 +988,16 @@ mod tests {
     /// messages, and the call it was made for keeps its tool call and result.
     #[tokio::test]
     async fn a_run_that_fills_the_window_is_summarized_and_goes_on() {
-        let (_dir, tools, page) = project();
+        let (_dir, tools, _) = project();
+        let tools = tools.for_chat(Arc::default());
         let model = model(vec![
             vec![
-                MockStreamEvent::tool_call("1", "get_page", json!({"page": page})),
+                MockStreamEvent::tool_call("1", "get_texts", json!({})),
                 MockStreamEvent::final_response(usage(13_000)),
             ],
             reply("The story so far."),
+            call("2", "mark_reviewed", json!({"reviewed":[[1,1]]})),
+            capped(),
             reply("Done."),
         ]);
         let mut context = Context::default();
@@ -997,13 +1010,37 @@ mod tests {
             })
             .collect();
         context.record([(earlier, usage(10_000))]);
-        let mut agent = Agent::new(tools, Tools::toolset(), model.clone().erase(), context);
-        let answer = agent
+        let mut agent = Agent::new(
+            tools,
+            Tools::panel_toolset(),
+            model.clone().erase(),
+            context,
+        );
+        agent
             .run("Read the page.", CancellationToken::new(), |_| {})
             .await
-            .expect("an answer");
+            .unwrap_err();
+        let answer = agent
+            .run("continue", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
         assert_eq!(answer, "Done.");
-        assert_eq!(model.request_count(), 3);
+        assert_eq!(model.request_count(), 5);
+        for index in [2, 3, 4] {
+            let sent = rig_core::test_utils::sent_documents(&model.requests()[index]);
+            assert_eq!(sent.len(), 1);
+            let project: Value = serde_json::from_str(&sent[0].1).unwrap();
+            let progress = &project["task"]["progress"];
+            assert_eq!(progress["delivered"], 1);
+            assert_eq!(
+                progress["reviewed"],
+                if index == 2 {
+                    json!([])
+                } else {
+                    json!([[1, 1]])
+                }
+            );
+        }
         let last = format!("{:?}", model.requests()[2].chat_history);
         assert!(last.contains("The story so far."));
         assert!(last.contains("ToolCall") && last.contains("ToolResult"));
@@ -1011,7 +1048,12 @@ mod tests {
         let kept = agent.context().messages();
         assert!(kept.len() < 40, "{}", kept.len());
         assert!(format!("{:?}", kept[0]).contains("The story so far."));
-        assert_eq!(*kept[kept.len() - 4], Message::user("Read the page."));
+        assert_eq!(
+            kept.iter()
+                .filter(|message| ***message == Message::user("Read the page."))
+                .count(),
+            1
+        );
     }
 
     fn capped() -> Vec<MockStreamEvent> {

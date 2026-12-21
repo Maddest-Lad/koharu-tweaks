@@ -399,6 +399,7 @@ export type Error = string
 export type Event =
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
+  | { type: 'revisited'; blocks: Value }
   | { type: 'tool_input'; part: number; tool: string | null; delta: string }
   | { type: 'tool_started'; call: number; tool: string; arguments: Value }
   | {
@@ -1231,6 +1232,17 @@ export type RendererConfig = {
 
 export type Result<T, E> = ({ Ok: T } & { Err?: never }) | ({ Err: E } & { Ok?: never })
 
+export type ReviewProgress = {
+  total: number
+  delivered: number
+  reviewed: [number, number][]
+  remaining: [number, number][]
+  confirmed: string[]
+  deferred: string[]
+  issues: { [key in string]: string }
+  changed: string[]
+}
+
 /**
  *  The document's version: new with each edit, and restored by undo and redo.
  *  Within a session, equal revisions are the same document; they have no order,
@@ -1668,6 +1680,10 @@ export const commands = {
   getAgentHistory: (session: string | null, before: number | null) =>
     runner('get_agent_history', (options) =>
       invoke<Transcript | null>('get_agent_history', { session, before }, options),
+    ),
+  getAgentProgress: (session: string) =>
+    runner('get_agent_progress', (options) =>
+      invoke<ReviewProgress | null>('get_agent_progress', { session }, options),
     ),
   /** Select a previously saved chat or create one. Only publish the new conversation after its transaction and transcript read both succeed. */
   selectAgentChat: (session: string, id: string | null) =>

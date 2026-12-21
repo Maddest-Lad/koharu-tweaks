@@ -36,7 +36,7 @@ impl Tool for GetTexts {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read visible source and translation pairs in Story order. Use {} for the chapter, start and end for an inclusive 1-based range, or just cursor with the last next value. Reread stale pages before editing.".into()
+        "Source and translations in Story order. Use {} for all, start and end for a 1-based inclusive range, or cursor from next.".into()
     }
 
     fn parameters(&self) -> Value {
@@ -96,7 +96,7 @@ impl Task {
         entry
     }
 
-    fn texts(
+    pub(super) fn texts(
         &mut self,
         session: &Session,
         translations: &Translations,
@@ -134,6 +134,7 @@ impl Task {
                 for row in texts {
                     rows.entry(row.page).or_insert_with(Vec::new).push(row);
                 }
+                self.review.order = scene.pages().map(|page| page.id).collect();
                 let mut pages = Vec::new();
                 for (index, page) in scene.pages().enumerate().take(end).skip(start - 1) {
                     let rows = rows.remove(&page.id).unwrap_or_default();
@@ -207,6 +208,16 @@ impl Task {
             output.push(value);
             if cursor.row < page.rows.len() {
                 break;
+            }
+            if session.revision() == cursor.revision
+                || self
+                    .review
+                    .order
+                    .iter()
+                    .copied()
+                    .eq(cursor.scene.pages().map(|p| p.id))
+            {
+                self.delivered(&cursor.scene, page.id)?;
             }
             cursor.page += 1;
             cursor.row = 0;

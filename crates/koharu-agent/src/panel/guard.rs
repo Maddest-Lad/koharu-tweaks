@@ -28,7 +28,7 @@ pub struct Selection {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct Scope {
     pub(super) pages: BTreeSet<PageId>,
-    pub(super) layers: BTreeSet<LayerId>,
+    pub(super) layers: BTreeMap<LayerId, PageId>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -53,6 +53,8 @@ enum Focus {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectArgs {
     scope: Option<Focus>,
+    #[schemars(with = "Option<Vec<[usize;2]>>")]
+    reconsider: Option<Vec<(usize, usize)>>,
 }
 
 pub(crate) struct Outline;
@@ -64,7 +66,7 @@ impl Tool for Outline {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read the page order, counts and assignment. Omit scope to keep the task. Only for an explicit redirect, set scope to selection, page, chapter or a 1-based range.".into()
+        "Page order, counts and task. Set scope only to redirect. Use reconsider to reopen ranges, e.g. [[2,4]].".into()
     }
 
     fn parameters(&self) -> Value {
@@ -80,13 +82,25 @@ impl Tool for Outline {
         args: Self::Args,
     ) -> Result<Value, Self::Error> {
         let tools = project(context)?;
-        if let Some(scope) = args.scope {
+        if args.scope.is_some() || args.reconsider.is_some() {
             let task = tools
                 .task
                 .as_ref()
                 .ok_or_else(|| failed("no active chat"))?;
             let scene = tools.session().lock().project();
-            task.lock().focus(&scene, scope).map_err(failed)?;
+            let mut current = task.lock();
+            let mut next = current.clone();
+            if let Some(scope) = args.scope {
+                next.focus(&scene, scope).map_err(failed)?;
+            }
+            if let Some(ranges) = args.reconsider {
+                next.reconsider(&scene, &ranges).map_err(failed)?;
+            }
+            *current = next;
+        }
+        if let Some(task) = &tools.task {
+            let scene = tools.session().lock().project();
+            task.lock().review.order = scene.pages().map(|p| p.id).collect();
         }
         tools.context().map_err(failed)
     }
@@ -106,7 +120,7 @@ impl Scope {
             if !self.includes(page.id) {
                 return false;
             }
-            if self.layers.is_empty() || self.layers.contains(&layer) {
+            if self.layers.is_empty() || self.layers.get(&layer) == Some(&page.id) {
                 return true;
             }
             current = parent.map(|p| p.id);
@@ -118,6 +132,7 @@ impl Scope {
 impl Task {
     pub fn begin(&mut self, scene: &Project, selection: Selection) -> Result<()> {
         self.observe(scene)?;
+        self.review.order = scene.pages().map(|p| p.id).collect();
         // A very first message may have waited behind a write that removed
         // the selection. Reject that request without poisoning the next one.
         for id in selection.pages.iter().chain(&selection.page) {
@@ -156,10 +171,12 @@ impl Task {
             }
             Focus::Selection if !selection.layers.is_empty() => {
                 for &id in &selection.layers {
-                    scope.layers.insert(id);
-                    if let Ok((page, _)) = scene.parent(id) {
-                        scope.pages.insert(page.id);
-                    }
+                    let page = scene
+                        .parent(id)
+                        .map_err(|_| anyhow::anyhow!("selected layer is gone"))?
+                        .0;
+                    scope.layers.insert(id, page.id);
+                    scope.pages.insert(page.id);
                 }
             }
             Focus::Selection => {
@@ -178,6 +195,7 @@ impl Task {
         }
         self.guard.anchor = Some(selection.clone());
         self.deferred.retain(|id, _| scope.contains(scene, *id));
+        self.cursor = None;
         self.guard.scope = scope;
         Ok(())
     }
@@ -205,7 +223,7 @@ impl Task {
         }
         let scope = &self.guard.scope;
         answer["scope"] = if !scope.layers.is_empty() {
-            json!({"layers":scope.layers.iter().map(|id| self.layer(*id)).collect::<Result<Vec<_>>>()?})
+            json!({"layers":scope.layers.keys().map(|id| self.layer(*id)).collect::<Result<Vec<_>>>()?})
         } else if !scope.pages.is_empty() {
             json!({"pages":scope.pages.iter().copied().map(&mut page).collect::<Result<Vec<_>>>()?})
         } else {
@@ -252,6 +270,7 @@ impl Task {
                 self.guard
                     .pages
                     .insert(*page, Hash::of(&serde_json::to_vec(value)?));
+                self.delivered(scene, *page)?;
                 for layer in &value.layers {
                     self.read_tree(scene, layer)?;
                 }

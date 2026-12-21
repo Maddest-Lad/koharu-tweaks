@@ -45,7 +45,10 @@ function show() {
 }
 
 describe('Agent panel', () => {
-  beforeEach(closeConversation)
+  beforeEach(() => {
+    closeConversation()
+    vi.spyOn(commands, 'getAgentProgress').mockResolvedValue(null)
+  })
   afterEach(() => vi.restoreAllMocks())
 
   it('restores partial text offline and leaves the old chat intact if New Chat fails', async () => {
@@ -85,6 +88,43 @@ describe('Agent panel', () => {
     await act(() => restoreConversation(null))
     receiveAgent({ session: 'open', entry: sent, unsaved: null })
     expect(useConversation.getState().turns).toEqual([])
+  })
+
+  it('shows revalidated ranges for the current chat and drops stale progress on New Chat', async () => {
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(
+      snapshot([sent, partial, entry(3, { type: 'repetition' })]),
+    )
+    vi.mocked(commands.getAgentProgress).mockResolvedValueOnce({
+      total: 60,
+      delivered: 59,
+      reviewed: [
+        [1, 7],
+        [9, 15],
+      ],
+      remaining: [
+        [8, 8],
+        [16, 60],
+      ],
+      confirmed: ['b1', 'b4'],
+      changed: ['p8'],
+      issues: {},
+      deferred: ['b19'],
+    })
+    await restoreConversation()
+    show()
+    const progress = await screen.findByRole('button', { name: /14\s*\/\s*60/ })
+    fireEvent.click(progress)
+    expect(await screen.findByText('1–7, 9–15')).toBeInTheDocument()
+    expect(screen.getByText('8, 16–60')).toBeInTheDocument()
+    expect(screen.getByText('b1, b4')).toBeInTheDocument()
+    expect(useConversation.getState().turns[1]).toMatchObject({ state: 'repetition' })
+    vi.spyOn(commands, 'selectAgentChat').mockResolvedValue({
+      ...snapshot(),
+      id: 'second',
+      session: 'second',
+    })
+    await act(() => restoreConversation(null))
+    expect(screen.queryByText('1–7, 9–15')).not.toBeInTheDocument()
   })
 
   it('remembers Stop before acknowledgement and keeps a correction active past late tool receipts', async () => {

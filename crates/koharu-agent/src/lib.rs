@@ -11,5 +11,5 @@ mod tools;
 
 pub use agent::{Agent, AgentConfig, Event, RepeatedCalls};
 pub use mcp::McpServer;
-pub use panel::{Panel, Task, guard::Selection};
+pub use panel::{Panel, Task, guard::Selection, review::ReviewProgress};
 pub use tools::{Tools, failed, project, schema};

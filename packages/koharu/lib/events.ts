@@ -3,7 +3,7 @@
 import { commands, events, type Change, type Loading, type PageId } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
 
-import { closeConversation, receiveAgent, restoreConversation } from './agent'
+import { closeConversation, receiveAgent, refreshAgentProgress, restoreConversation } from './agent'
 import { toHex } from './color'
 import i18n from './i18n'
 import {
@@ -61,7 +61,11 @@ export function hear(active: () => boolean): Promise<void> {
       toast.add({ type: 'info', title: i18n.t(`canvas.notice.${notice}`, { alt: altLabel }) }),
     ),
     listen(events.agent, receiveAgent),
-    listen(events.pipeline, receivePipeline),
+    listen(events.pipeline, (event) => {
+      receivePipeline(event)
+      if (event.kind === 'queued' || event.kind === 'ended' || event.stage === 'translate')
+        refreshAgentProgress()
+    }),
     listen(events.download, receiveDownload),
     listen(events.chapter, receiveChapter),
   ])
@@ -121,6 +125,7 @@ function receivePage(page: PageId | null): void {
  * the texts Find searches.
  * The scene names every page whose layers, pixels, or styles changed. */
 function receiveChange(change: Change): void {
+  refreshAgentProgress()
   const { selectedPages, selectPages } = useKoharuStore.getState()
   const kept = selectedPages.filter((page) => !change.pages.removed.includes(page))
   if (kept.length < selectedPages.length) selectPages(kept)

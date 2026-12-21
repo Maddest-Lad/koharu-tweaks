@@ -75,6 +75,25 @@ pub fn get_agent_history(
     Ok(Some(snapshot))
 }
 
+#[tauri::command]
+#[specta::specta]
+pub fn get_agent_progress(
+    app: State<'_, Arc<App>>,
+    session: String,
+) -> Result<Option<koharu_agent::ReviewProgress>> {
+    let tools = {
+        let project = app.project.lock();
+        let Some(project) = project.as_ref() else {
+            return Ok(None);
+        };
+        let Some(chat) = project.chat.as_ref().filter(|chat| chat.session == session) else {
+            return Ok(None);
+        };
+        app.tools(project).for_chat(chat.task.clone())
+    };
+    Ok(tools.review_progress()?)
+}
+
 /// Select a previously saved chat or create one. Only publish the new
 /// conversation after its transaction and transcript read both succeed.
 #[tauri::command]

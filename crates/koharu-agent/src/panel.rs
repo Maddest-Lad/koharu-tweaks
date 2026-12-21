@@ -3,6 +3,7 @@
 
 mod deferred;
 pub(crate) mod guard;
+pub(crate) mod review;
 pub(crate) mod texts;
 
 use std::collections::BTreeMap;
@@ -26,6 +27,7 @@ use crate::{failed, project};
 pub struct Task {
     project: Option<ProjectId>,
     guard: guard::Guard,
+    review: review::Review,
     deferred: BTreeMap<LayerId, deferred::Deferred>,
     problems: BTreeMap<LayerId, String>,
     pages: IndexSet<PageId>,
@@ -223,6 +225,20 @@ impl Task {
         match query {
             Query::GetProject => {
                 value["task"] = self.assignment(scene)?;
+                if !self.review.order.is_empty()
+                    && !self
+                        .review
+                        .order
+                        .iter()
+                        .copied()
+                        .eq(scene.pages().map(|p| p.id))
+                {
+                    value["task"]["refresh_order_before_marking"] = true.into();
+                }
+                if self.tracking() {
+                    value["task"]["progress"] =
+                        serde_json::to_value(self.progress(scene, translations)?)?;
+                }
                 value
                     .as_object_mut()
                     .context("expected a project")?
@@ -251,7 +267,12 @@ impl Task {
         Ok(())
     }
 
-    pub(crate) fn change(&mut self, scene: &Project, change: &Change) -> Result<Value> {
+    pub(crate) fn change(
+        &mut self,
+        before: &Project,
+        scene: &Project,
+        change: &Change,
+    ) -> Result<Value> {
         for &id in &change.layers {
             if scene.layer(id).is_ok() {
                 self.guard.seen.insert(id, Self::stamp(scene, id)?);
@@ -259,6 +280,7 @@ impl Task {
                 self.guard.seen.remove(&id);
             }
         }
+        self.changed(before, scene, change)?;
         let mut created = Vec::new();
         for object in &change.created {
             let (id, label) = match object {
@@ -390,7 +412,13 @@ impl<T: Tool<Error = ToolExecutionError>> Tool for Panel<T> {
 
     fn description(&self) -> String {
         match T::NAME {
-            "wait" => "Wait up to 30 seconds. Returns status, new events and page failures.".into(),
+            "get_page"=>"Page, scan and nested layers in reading order. Use get_layer for paths and masks.".into(),
+            "get_layer"=>"Full layer and children.".into(),
+            "edit"=>"Apply all ops as one undo step or none. Returns changes.".into(),
+            "run"=>"Run stages in the background, replacing their prior output. Returns a run ID for wait.".into(),
+            "wait" => "Wait up to 30 seconds for new events, status and failures.".into(),
+            "unload"=>"Release idle pipeline models after current GPU work.".into(),
+            "view"=>"View an edited page or raw scan at up to 1280 px. Crop to read small text.".into(),
             _ => self.0.description(),
         }
     }
@@ -403,6 +431,7 @@ impl<T: Tool<Error = ToolExecutionError>> Tool for Panel<T> {
             let Some(obj) = schema.as_object_mut() else {
                 return;
             };
+            obj.remove("title");
             let label = edit
                 && matches!(field, "page" | "layer" | "parent" | "id")
                 && obj.get("type").is_some_and(|t| {

@@ -1,5 +1,6 @@
 'use client'
 
+import { useQuery } from '@tanstack/react-query'
 import { create } from 'zustand'
 
 import {
@@ -12,9 +13,12 @@ import {
   type Selection,
 } from '@koharu/ipc/protocol'
 
+import { queryClient, refresh } from './queries'
+
 /** The transcript is local to the project. Model context may be much shorter. */
 export type Part =
   | { type: 'text'; text: string }
+  | { type: 'revisited'; blocks: unknown }
   | { type: 'thinking'; text: string; started: number; ended: number | null }
   | {
       type: 'tool'
@@ -66,6 +70,23 @@ export const useConversation = create<Conversation>()(() => ({
   submitting: 0,
 }))
 
+export function useAgentProgress(session: string | null) {
+  return useQuery({
+    queryKey: ['agentProgress', session],
+    enabled: !!session,
+    gcTime: 0,
+    queryFn: () => commands.getAgentProgress(session!),
+  })
+}
+
+export function refreshAgentProgress() {
+  const { session } = useConversation.getState()
+  if (!session) return
+  const queryKey = ['agentProgress', session]
+  // A read already in flight may predate this edit or receipt.
+  void queryClient.cancelQueries({ queryKey }).then(() => refresh(queryKey))
+}
+
 function settle(parts: Part[], at: number, interrupted = false): Part[] {
   return parts.map((part) => {
     if (part.type === 'thinking' && part.ended === null) return { ...part, ended: at }
@@ -82,6 +103,8 @@ function told(parts: Part[], event: Event, at: number): Part[] {
       return last?.type === 'text'
         ? [...parts.slice(0, -1), { ...last, text: last.text + event.delta }]
         : [...settle(parts, at), { type: 'text', text: event.delta }]
+    case 'revisited':
+      return [...settle(parts, at), { type: 'revisited', blocks: event.blocks }]
     case 'reasoning':
       return last?.type === 'thinking' && last.ended === null
         ? [...parts.slice(0, -1), { ...last, text: last.text + event.delta }]
@@ -204,6 +227,12 @@ export function receiveAgent(update: AgentUpdate): void {
     const { entry, unsaved } = pending.get(next.through + 1)!
     pending.delete(entry.seq)
     const { event } = entry
+    if (
+      event.type !== 'event' ||
+      event.event.type === 'tool_finished' ||
+      event.event.type === 'revisited'
+    )
+      refreshAgentProgress()
     next = {
       ...next,
       turns: append(next.turns, entry),
@@ -263,6 +292,7 @@ export async function restoreConversation(select?: string | null): Promise<void>
       prompt: same ? useConversation.getState().prompt : '',
       submitting: same ? useConversation.getState().submitting : 0,
     })
+    if (same) refreshAgentProgress()
     loading.push(...late)
   } catch (error) {
     if (active === generation) useConversation.setState({ unsaved: String(error) })

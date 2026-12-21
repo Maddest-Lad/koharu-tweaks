@@ -23,13 +23,14 @@ import {
   restoreConversation,
   stopGeneration,
   submitMessage,
+  useAgentProgress,
   useConversation,
   type Turn,
 } from '@/lib/agent'
 import { modelName, REASONING } from '@/lib/models'
 import { agentSelection, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { type AgentConfig } from '@koharu/ipc/protocol'
+import { type AgentConfig, type ReviewProgress } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
@@ -60,6 +61,7 @@ export function AgentPanel() {
     unsaved,
     model: previousModel,
   } = useConversation()
+  const progress = useAgentProgress(session).data
   const [history, setHistory] = useState(false)
   const shown = useKoharuStore((state) => state.panel === 'agent')
   const [choosing, setChoosing] = useState(false)
@@ -150,6 +152,7 @@ export function AgentPanel() {
       </ScrollArea>
 
       <div className='shrink-0 p-2.5'>
+        {progress && <Progress progress={progress} />}
         {unsaved && (
           <div role='alert' className='mb-2 text-[11px] text-destructive'>
             <p className='wrap-anywhere'>
@@ -334,6 +337,82 @@ export function AgentPanel() {
   }
 }
 
+function Progress({ progress }: { progress: ReviewProgress }) {
+  const { t } = useTranslation()
+  const { total, delivered, reviewed, remaining, confirmed, deferred, issues, changed } = progress
+  const count = reviewed.reduce((sum, [from, to]) => sum + to - from + 1, 0)
+  const ranges = (pages: ReviewProgress['reviewed']) =>
+    pages.map(([from, to]) => (from === to ? String(from) : `${from}–${to}`)).join(', ')
+  const details = [
+    [t('agent.reviewed'), ranges(reviewed)],
+    [t('agent.remaining'), ranges(remaining)],
+    [t('agent.confirmed'), confirmed.join(', ')],
+    [t('agent.deferred'), deferred.join(', ')],
+    [t('agent.changed'), changed.join(', ')],
+    [t('agent.issues'), Object.keys(issues).join(', ')],
+  ]
+  return (
+    <Collapsible className='mb-2 text-[11px] leading-4 text-muted-foreground'>
+      <CollapsibleTrigger className='group flex w-full items-center gap-2 rounded-sm px-1 py-0.5 text-start outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring/40'>
+        <span className='grid min-w-0 flex-1 gap-1'>
+          <span className='flex flex-wrap justify-between gap-x-2 tabular-nums'>
+            <span className='font-medium text-foreground'>
+              {t('agent.reviewed')} {count}/{total}
+            </span>
+            <span>
+              {t('agent.delivered')} {delivered} · {t('agent.confirmed')} {confirmed.length}
+            </span>
+          </span>
+          <span className='h-1 overflow-hidden rounded-full bg-muted-foreground/15'>
+            <span
+              className='block h-full rounded-full bg-primary'
+              style={{ width: `${total ? (count / total) * 100 : 0}%` }}
+            />
+          </span>
+          {(deferred.length > 0 || changed.length > 0 || Object.keys(issues).length > 0) && (
+            <span className='flex flex-wrap gap-x-3'>
+              {deferred.length > 0 && (
+                <span>
+                  {t('agent.deferred')} {deferred.length}
+                </span>
+              )}
+              {changed.length > 0 && (
+                <span>
+                  {t('agent.changed')} {changed.length}
+                </span>
+              )}
+              {Object.keys(issues).length > 0 && (
+                <span>
+                  {t('agent.issues')} {Object.keys(issues).length}
+                </span>
+              )}
+            </span>
+          )}
+        </span>
+        <ChevronRight className='size-3 shrink-0 group-data-[panel-open]:rotate-90' />
+      </CollapsibleTrigger>
+      <CollapsibleContent className='max-h-32 overflow-y-auto px-1 pt-1 select-text'>
+        <dl>
+          {details.map(
+            ([label, value]) =>
+              value && (
+                <div key={label} className='flex justify-between gap-3'>
+                  <dt>{label}</dt>
+                  <dd
+                    className='min-w-0 text-end wrap-anywhere text-foreground tabular-nums'
+                    dir='ltr'
+                  >
+                    {value}
+                  </dd>
+                </div>
+              ),
+          )}
+        </dl>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
 /** The agent's turn: its parts in order, then how it ended when not with its answer. */
 function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> }) {
   const { t } = useTranslation()
@@ -342,6 +421,7 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
   const waiting =
     turn.state === 'running' &&
     (last === undefined ||
+      last.type === 'revisited' ||
       (last.type === 'tool' && last.state !== 'running') ||
       (last.type === 'thinking' && last.ended !== null))
   return (
@@ -351,6 +431,12 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
           <Markdown key={index} className='text-foreground select-text'>
             {part.text}
           </Markdown>
+        ) : part.type === 'revisited' ? (
+          <Fold key={index} label={t('agent.revisited')}>
+            <pre className='max-h-52 overflow-auto rounded-md bg-muted p-2 text-[10px] leading-4 wrap-anywhere whitespace-pre-wrap select-text'>
+              {JSON.stringify(part.blocks, null, 2)}
+            </pre>
+          </Fold>
         ) : part.type === 'thinking' ? (
           <Fold
             key={index}

@@ -81,6 +81,7 @@ impl Tools {
         let mut tools = ToolSet::default();
         tools.add_tool(crate::panel::guard::Outline);
         tools.add_tool(crate::panel::texts::GetTexts);
+        tools.add_tool(crate::panel::review::MarkReviewed);
         tools.add_tool(Panel(GetPage));
         tools.add_tool(Panel(GetLayer));
         tools.add_tool(Panel(Edit));
@@ -171,10 +172,11 @@ impl Tools {
                 &self.pipeline.translations(&self.session),
             )
             .map_err(failed)?;
+            let before = session.project();
             let change = session.apply(edit).map_err(failed)?;
             let scene = session.project();
             task.observe(&scene).map_err(failed)?;
-            return task.change(&scene, &change).map_err(failed);
+            return task.change(&before, &scene, &change).map_err(failed);
         }
         serde_json::to_value(session.apply(edit).map_err(failed)?).map_err(failed)
     }
