@@ -22,6 +22,10 @@
     "waitingForConnection": "연결을 기다리는 중…"
   },
   "agent": {
+    "editMessage": "메시지 편집",
+    "saveAndSend": "저장 후 보내기",
+    "stopAndSend": "중지 후 보내기",
+    "editHint": "이 메시지로 대화를 되돌립니다. 원래 대화는 기록에 남고 프로젝트 변경 사항도 유지됩니다.",
     "presets": "프리셋",
     "insertPreset": "편집 가능한 영어 프롬프트 삽입",
     "polish": "영어 대사 다듬기",

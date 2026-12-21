@@ -22,6 +22,10 @@
     "waitingForConnection": "来勒等连接…"
   },
   "agent": {
+    "editMessage": "编辑消息",
+    "saveAndSend": "保存搭仔发送",
+    "stopAndSend": "停下来再发送",
+    "editHint": "对话会退到搿条消息。原先个对话保留勒聊天记录里向，项目个改动也会保留。",
     "presets": "预设",
     "insertPreset": "插入好编辑个英文提示词",
     "polish": "润色英文对白",

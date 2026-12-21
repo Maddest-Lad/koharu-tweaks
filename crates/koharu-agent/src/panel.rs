@@ -45,6 +45,16 @@ pub struct Task {
 }
 
 impl Task {
+    /// References in an edited prompt still name the same objects, even
+    /// when the project has been reordered since the saved turn.
+    pub fn inherit_references(&mut self, source: &Self) {
+        self.pages.clone_from(&source.pages);
+        self.blocks.clone_from(&source.blocks);
+        self.layers.clone_from(&source.layers);
+        self.parts.clone_from(&source.parts);
+        self.next = source.next;
+    }
+
     /// Keep the initial assignment and the most recent corrections nearby.
     /// The transcript holds every message even when the model window shrinks.
     pub fn instruction(&mut self, prompt: &str) {

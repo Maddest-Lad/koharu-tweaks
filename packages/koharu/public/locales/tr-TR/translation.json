@@ -22,6 +22,10 @@
     "waitingForConnection": "Bağlantı bekleniyor…"
   },
   "agent": {
+    "editMessage": "Mesajı düzenle",
+    "saveAndSend": "Kaydet ve gönder",
+    "stopAndSend": "Durdur ve gönder",
+    "editHint": "Sohbet bu mesaja geri döner. Önceki sohbet geçmişte kalır. Projedeki değişiklikler korunur.",
     "presets": "Şablonlar",
     "insertPreset": "Düzenlenebilir İngilizce istem ekle",
     "polish": "İngilizce diyalogları iyileştir",

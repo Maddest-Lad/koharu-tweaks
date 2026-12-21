@@ -48,6 +48,15 @@ export type AgentEvent =
   | { type: 'damaged' }
   | { type: 'stopped' }
 
+export type AgentStart = {
+  run: string
+  edited: Transcript | null
+}
+
+export type AgentTarget =
+  | ({ selection: Selection } & { edit?: never })
+  | ({ edit: string } & { selection?: never })
+
 export type AgentUpdate = {
   /**  Unique to this opening, including when the same file is reopened. */
   session: string
@@ -1693,9 +1702,9 @@ export const commands = {
     runner('get_pipeline_events', (options) =>
       invoke<PipelineEvent[]>('get_pipeline_events', {}, options),
     ),
-  runAgent: (session: string, prompt: string, model: string, selection: Selection) =>
+  runAgent: (session: string, prompt: string, model: string, target: AgentTarget) =>
     runner('run_agent', (options) =>
-      invoke<string>('run_agent', { session, prompt, model, selection }, options),
+      invoke<AgentStart>('run_agent', { session, prompt, model, target }, options),
     ),
   stopAgent: (session: string, run: string) =>
     runner('stop_agent', (options) => invoke<null>('stop_agent', { session, run }, options)),

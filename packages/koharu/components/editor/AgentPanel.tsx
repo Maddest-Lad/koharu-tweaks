@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   History,
+  Pencil,
   Square,
   SquarePen,
   X,
@@ -53,6 +54,7 @@ export function AgentPanel() {
   const { t } = useTranslation()
   const {
     turns,
+    editing,
     prompt,
     session,
     chats,
@@ -77,6 +79,15 @@ export function AgentPanel() {
   const preferences = usePreferences().data
   const save = useSavePreferences()
   const list = useRef<HTMLDivElement>(null)
+  const editor = useRef<HTMLTextAreaElement>(null)
+  const editRun = editing?.run
+  useEffect(() => {
+    const input = editor.current
+    if (input && editRun) {
+      input.focus({ preventScroll: true })
+      input.parentElement?.scrollIntoView({ block: 'nearest' })
+    }
+  }, [editRun])
   // Whether the transcript follows what arrives: until the user scrolls up from its end.
   const following = useRef(true)
   const earlier = useMutation({ mutationFn: loadEarlier })
@@ -84,19 +95,19 @@ export function AgentPanel() {
   // Hidden behind another tab it has nowhere to scroll, so it catches up once shown.
   useEffect(() => {
     const viewport = list.current
-    if (viewport && following.current) viewport.scrollTop = viewport.scrollHeight
-  }, [turns, shown])
+    if (viewport && !editRun && following.current) viewport.scrollTop = viewport.scrollHeight
+  }, [turns, shown, editRun])
 
   // Progress details and the composer resize independently of the message list.
   useEffect(() => {
     const viewport = list.current
     if (!viewport) return
     const resize = new ResizeObserver(() => {
-      if (following.current) viewport.scrollTop = viewport.scrollHeight
+      if (!editRun && following.current) viewport.scrollTop = viewport.scrollHeight
     })
     resize.observe(viewport)
     return () => resize.disconnect()
-  }, [preferences, shown])
+  }, [preferences, shown, editRun])
 
   if (!preferences) {
     return (
@@ -109,6 +120,14 @@ export function AgentPanel() {
   const config = preferences.agent
   const model = config.model ?? null
   const studio = model && vendorOf(model) === 'lmstudio'
+  const canSend =
+    !!model &&
+    !!session &&
+    !loading &&
+    !unsaved &&
+    recovery !== 'read_only' &&
+    !(studio && changingModel)
+  const canEdit = !!session && !loading && !submitting && !unsaved && recovery !== 'read_only'
   const usage = turns.findLast((turn) => turn.role === 'assistant' && turn.tokens !== undefined)
   const picker =
     'h-6 w-auto max-w-36 min-w-0 gap-1 border-0 bg-transparent px-1.5 text-[11px] text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
@@ -144,12 +163,83 @@ export function AgentPanel() {
             )}
             {turns.map((turn) =>
               turn.role === 'user' ? (
-                <div
-                  key={turn.id}
-                  className='ml-auto max-w-[85%] min-w-0 rounded-2xl bg-muted px-3 py-2 text-xs leading-5 wrap-anywhere whitespace-pre-wrap select-text'
-                >
-                  {turn.text}
-                </div>
+                editing?.run === turn.run ? (
+                  <div
+                    key={turn.id}
+                    className='grid min-w-0 gap-2 rounded-xl border border-input bg-muted/50 p-2'
+                  >
+                    <Textarea
+                      ref={editor}
+                      aria-label={t('agent.editMessage')}
+                      value={editing.text}
+                      readOnly={loading}
+                      className='max-h-52 resize-none bg-background text-xs leading-5'
+                      onChange={(e) =>
+                        useConversation.setState({
+                          editing: { run: turn.run, text: e.target.value },
+                        })
+                      }
+                      onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing) return
+                        if (event.key === 'Escape') {
+                          event.preventDefault()
+                          event.stopPropagation()
+                          cancelEdit()
+                        } else if (event.key === 'Enter' && !event.shiftKey) {
+                          event.preventDefault()
+                          saveEdit(turn.text)
+                        }
+                      }}
+                    />
+                    {editing.error && (
+                      <p role='alert' className='px-1 text-[11px] wrap-anywhere text-destructive'>
+                        {editing.error}
+                      </p>
+                    )}
+                    <p className='px-1 text-[11px] leading-4 text-muted-foreground'>
+                      {t('agent.editHint')}
+                    </p>
+                    <div className='flex flex-wrap justify-end gap-1.5'>
+                      <Button variant='ghost' size='sm' disabled={loading} onClick={cancelEdit}>
+                        {t('agent.cancel')}
+                      </Button>
+                      <Button
+                        size='sm'
+                        disabled={!canSaveEdit(turn.text)}
+                        onClick={() => saveEdit(turn.text)}
+                      >
+                        {loading ? (
+                          <Spinner className='size-3.5' />
+                        ) : (
+                          <ArrowUp className='size-3.5' />
+                        )}
+                        {t(running ? 'agent.stopAndSend' : 'agent.saveAndSend')}
+                      </Button>
+                    </div>
+                  </div>
+                ) : (
+                  <div key={turn.id} className='flex min-w-0 items-start justify-end gap-1'>
+                    {!editing && recovery !== 'read_only' && (
+                      <Button
+                        type='button'
+                        variant='ghost'
+                        size='icon-sm'
+                        disabled={!canEdit}
+                        title={t('agent.editMessage')}
+                        aria-label={t('agent.editMessage')}
+                        className='mt-0.5 size-7 shrink-0 rounded-full text-muted-foreground hover:text-foreground'
+                        onClick={() =>
+                          useConversation.setState({ editing: { run: turn.run, text: turn.text } })
+                        }
+                      >
+                        <Pencil className='size-3.5' />
+                      </Button>
+                    )}
+                    <div className='max-w-[85%] min-w-0 rounded-2xl bg-muted px-3 py-2 text-xs leading-5 wrap-anywhere whitespace-pre-wrap select-text'>
+                      {turn.text}
+                    </div>
+                  </div>
+                )
               ) : (
                 <AssistantTurn key={turn.id} turn={turn} />
               ),
@@ -197,7 +287,7 @@ export function AgentPanel() {
         )}
         <div className='rounded-2xl border border-input bg-background p-2 shadow-xs transition-colors focus-within:border-ring'>
           <div className='mb-1 flex min-w-0 items-center justify-between gap-1'>
-            <AgentPresets disabled={recovery === 'read_only'} />
+            <AgentPresets disabled={!!editing || recovery === 'read_only'} />
             {studio && shown && (
               <StudioControls
                 key={model}
@@ -210,7 +300,7 @@ export function AgentPanel() {
           <Textarea
             id='agent-message'
             value={prompt}
-            disabled={recovery === 'read_only'}
+            disabled={!!editing || recovery === 'read_only'}
             aria-label={t('agent.message')}
             placeholder={t('agent.placeholder')}
             className='max-h-40 min-h-10 resize-none border-0 bg-transparent px-1 py-0.5 text-xs leading-5 shadow-none focus-visible:ring-0 dark:bg-transparent'
@@ -273,7 +363,7 @@ export function AgentPanel() {
                 <PopoverTrigger
                   type='button'
                   aria-label={t('agent.history')}
-                  disabled={busy || loading || !session}
+                  disabled={!!editing || busy || loading || !session}
                   className='grid size-7 place-items-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50'
                 >
                   <History className='size-3.5' />
@@ -315,7 +405,7 @@ export function AgentPanel() {
                       variant='ghost'
                       size='icon-sm'
                       aria-label={t('agent.newChat')}
-                      disabled={busy || !session || loading || turns.length === 0}
+                      disabled={!!editing || busy || !session || loading || turns.length === 0}
                       className='size-7 rounded-full text-muted-foreground hover:text-foreground'
                       onClick={() => select(null)}
                     />
@@ -329,27 +419,19 @@ export function AgentPanel() {
                 <Button
                   type='button'
                   size='icon-sm'
-                  aria-label={t('agent.cancel')}
+                  aria-label={t('activity.stop')}
                   className='size-7 rounded-full'
                   onClick={() => session && stopGeneration(session, running)}
                 >
                   <Square className='size-3 fill-current' />
                 </Button>
               )}
-              {(!busy || prompt.trim()) && (
+              {!editing && (!busy || prompt.trim()) && (
                 <Button
                   type='button'
                   size='icon-sm'
                   aria-label={t('agent.send')}
-                  disabled={
-                    (studio && changingModel) ||
-                    !prompt.trim() ||
-                    !model ||
-                    !session ||
-                    loading ||
-                    !!unsaved ||
-                    recovery === 'read_only'
-                  }
+                  disabled={!canSend || !prompt.trim()}
                   className='size-7 rounded-full'
                   onClick={() => void submit()}
                 >
@@ -373,18 +455,24 @@ export function AgentPanel() {
     void restoreConversation(id)
   }
 
+  function cancelEdit() {
+    if (!loading) useConversation.setState({ editing: null })
+  }
+
+  function canSaveEdit(original: string) {
+    const message = editing?.text.trim()
+    return canSend && canEdit && !!message && message !== original.trim()
+  }
+
+  function saveEdit(original: string) {
+    if (!editing || !model || !canSaveEdit(original)) return
+    following.current = true
+    void restoreConversation({ edit: editing.run, message: editing.text.trim(), model })
+  }
+
   function submit() {
     const message = prompt.trim()
-    if (
-      (studio && changingModel) ||
-      !message ||
-      !model ||
-      !session ||
-      loading ||
-      unsaved ||
-      recovery === 'read_only'
-    )
-      return
+    if (editing || !canSend || !message || !model || !session) return
     following.current = true
     submitMessage(session, message, model, agentSelection())
   }

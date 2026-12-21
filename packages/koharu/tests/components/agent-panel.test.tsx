@@ -7,7 +7,7 @@ import { closeConversation, receiveAgent, restoreConversation, useConversation }
 import { modelsKey, preferencesKey, projectKey, queryClient } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import translations from '@/public/locales/en-US/translation.json'
-import { commands, type Entry, type Transcript } from '@koharu/ipc/protocol'
+import { commands, type AgentStart, type Entry, type Transcript } from '@koharu/ipc/protocol'
 
 function snapshot(entries: Entry[] = []): Transcript {
   return {
@@ -172,6 +172,133 @@ describe('Agent panel', () => {
     expect(useConversation.getState().turns).toEqual([])
   })
 
+  it('edits only the selected user message and keeps a separate composer draft on cancel', async () => {
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(
+      snapshot([sent, partial, entry(3, { type: 'stopped' })]),
+    )
+    const send = vi.spyOn(commands, 'runAgent')
+    await restoreConversation()
+    show()
+    const input = screen.getByRole('textbox', { name: translations.agent.message })
+    fireEvent.change(input, { target: { value: 'another thought' } })
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.editMessage }))
+    const edit = screen.getByRole('textbox', { name: translations.agent.editMessage })
+    expect(edit).toHaveValue('Translate the chapter')
+    expect(edit).toHaveFocus()
+    expect(screen.getByRole('button', { name: translations.agent.saveAndSend })).toBeDisabled()
+    fireEvent.change(edit, { target: { value: '  ' } })
+    fireEvent.keyDown(edit, { key: 'Enter' })
+    fireEvent.change(edit, { target: { value: 'Only page 9' } })
+    fireEvent.keyDown(edit, { key: 'Enter', isComposing: true })
+    fireEvent.keyDown(edit, { key: 'Enter', shiftKey: true })
+    fireEvent.keyDown(edit, { key: 'Escape' })
+    expect(send).not.toHaveBeenCalled()
+    expect(input).toHaveValue('another thought')
+    expect(input).toBeEnabled()
+    expect(screen.getByText('Translate the chapter')).toBeInTheDocument()
+    expect(screen.getByText('An incomplete answer')).toBeInTheDocument()
+  })
+
+  it('replaces a running turn, buffers early replies and drops trailing events from the original', async () => {
+    const old = snapshot([sent, partial])
+    old.live = ['one']
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(old)
+    const accepted = Promise.withResolvers<AgentStart>()
+    const send = vi.spyOn(commands, 'runAgent').mockReturnValue(accepted.promise)
+    await restoreConversation()
+    useConversation.setState({ prompt: 'later' })
+    show()
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.editMessage }))
+    expect(send).not.toHaveBeenCalled()
+    const input = screen.getByRole('textbox', { name: translations.agent.editMessage })
+    fireEvent.change(input, { target: { value: 'Just check names' } })
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.stopAndSend }))
+    expect(send).toHaveBeenCalledWith('open', 'Just check names', 'new/local', { edit: 'one' })
+    const edited = {
+      ...snapshot([
+        entry(
+          1,
+          { type: 'sent', selection, model: 'new/local', prompt: 'Just check names' },
+          'replacement',
+        ),
+      ]),
+      id: 'branch',
+      session: 'new',
+      model: 'new/local',
+      live: ['replacement'],
+    }
+    act(() => {
+      receiveAgent({ session: 'open', entry: entry(3, { type: 'stopped' }), unsaved: null })
+      receiveAgent({
+        session: 'new',
+        entry: entry(
+          2,
+          { type: 'event', event: { type: 'text', delta: 'New reply' } },
+          'replacement',
+        ),
+        unsaved: null,
+      })
+      accepted.resolve({ run: 'replacement', edited })
+    })
+    expect(await screen.findByText('New reply')).toBeInTheDocument()
+    expect(screen.queryByText('An incomplete answer')).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox')).toHaveValue('later')
+    expect(useConversation.getState()).toMatchObject({
+      id: 'branch',
+      session: 'new',
+      editing: null,
+      through: 2,
+      turns: [{ text: 'Just check names' }, { state: 'running' }],
+    })
+    expect(send).toHaveBeenCalledTimes(1)
+  })
+
+  it('retries a failed edit on an earlier page without losing the draft or reloading history', async () => {
+    const history = vi
+      .spyOn(commands, 'getAgentHistory')
+      .mockResolvedValueOnce({
+        ...snapshot([entry(3, sent.event, 'later')]),
+        through: 3,
+        older: true,
+      })
+      .mockResolvedValueOnce(snapshot([sent, partial]))
+    const send = vi
+      .spyOn(commands, 'runAgent')
+      .mockRejectedValueOnce('disk full')
+      .mockResolvedValueOnce({
+        run: 'replacement',
+        edited: {
+          ...snapshot([
+            entry(
+              1,
+              { type: 'sent', selection, prompt: 'Retry this', model: 'new/local' },
+              'replacement',
+            ),
+          ]),
+          id: 'branch',
+          session: 'new',
+          live: ['replacement'],
+        },
+      })
+    await restoreConversation()
+    show()
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.earlier }))
+    await screen.findByText('An incomplete answer')
+    fireEvent.click(screen.getAllByRole('button', { name: translations.agent.editMessage })[0]!)
+    const edit = screen.getByRole('textbox', { name: translations.agent.editMessage })
+    fireEvent.change(edit, { target: { value: 'Retry this' } })
+    fireEvent.keyDown(edit, { key: 'Enter' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('disk full')
+    expect(edit).toHaveValue('Retry this')
+    expect(screen.getByText('An incomplete answer')).toBeInTheDocument()
+    expect(useConversation.getState().session).toBe('open')
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.saveAndSend }))
+    await waitFor(() => expect(useConversation.getState().session).toBe('new'))
+    expect(send).toHaveBeenLastCalledWith('open', 'Retry this', 'new/local', { edit: 'one' })
+    expect(history).toHaveBeenCalledTimes(2)
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+  })
+
   it('keeps readable content when the saved task is damaged and allows a separate chat', async () => {
     vi.spyOn(commands, 'getAgentHistory').mockResolvedValue({
       ...snapshot([sent, partial, entry(3, { type: 'damaged' })]),
@@ -186,6 +313,9 @@ describe('Agent panel', () => {
     show()
     expect(screen.getByText('An incomplete answer')).toBeInTheDocument()
     expect(screen.getByRole('textbox')).toBeDisabled()
+    expect(
+      screen.queryByRole('button', { name: translations.agent.editMessage }),
+    ).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
     await waitFor(() => expect(screen.getByRole('textbox')).toBeEnabled())
     expect(useConversation.getState().id).toBe('fresh')
@@ -230,11 +360,11 @@ describe('Agent panel', () => {
 
   it('remembers Stop before acknowledgement and keeps a correction active past late tool receipts', async () => {
     vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(snapshot())
-    const first = Promise.withResolvers<string>()
+    const first = Promise.withResolvers<AgentStart>()
     const send = vi
       .spyOn(commands, 'runAgent')
       .mockReturnValueOnce(first.promise)
-      .mockResolvedValue('two')
+      .mockResolvedValue({ run: 'two', edited: null })
     const stop = vi.spyOn(commands, 'stopAgent').mockResolvedValue(null)
     await restoreConversation()
     show()
@@ -244,17 +374,17 @@ describe('Agent panel', () => {
     expect(input).toHaveValue('Translate the chapter')
     fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getByRole('button', { name: translations.activity.stop }))
     queryClient.setQueryData(projectKey, { page: 'p12' })
     useKoharuStore.setState({ selectedLayers: selection.layers, selectedPages: selection.pages })
     fireEvent.change(input, { target: { value: 'Keep the names' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
     queryClient.setQueryData(projectKey, { page: 'p18' })
     useKoharuStore.setState({ selectedLayers: [], selectedPages: ['p18'] })
-    first.resolve('one')
+    first.resolve({ run: 'one', edited: null })
     await waitFor(() => expect(stop).toHaveBeenCalledWith('open', 'one'))
     await waitFor(() =>
-      expect(send).toHaveBeenLastCalledWith('open', 'Keep the names', 'new/local', selection),
+      expect(send).toHaveBeenLastCalledWith('open', 'Keep the names', 'new/local', { selection }),
     )
     const started = (call: number) =>
       entry(call + 1, {
@@ -299,7 +429,7 @@ describe('Agent panel', () => {
       ],
     })
     expect(turns[3]).toMatchObject({ state: 'running', id: 'two' })
-    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getByRole('button', { name: translations.activity.stop }))
     expect(stop).toHaveBeenLastCalledWith('open', 'two')
   })
 })

@@ -22,6 +22,10 @@
     "waitingForConnection": "Aguardando a conexão…"
   },
   "agent": {
+    "editMessage": "Editar mensagem",
+    "saveAndSend": "Salvar e enviar",
+    "stopAndSend": "Parar e enviar",
+    "editHint": "A conversa voltará a esta mensagem. A original ficará no histórico e as alterações do projeto serão mantidas.",
     "presets": "Predefinições",
     "insertPreset": "Inserir uma instrução editável em inglês",
     "polish": "Refinar diálogos em inglês",

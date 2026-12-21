@@ -22,6 +22,10 @@
     "waitingForConnection": "正在等待连接…"
   },
   "agent": {
+    "editMessage": "编辑消息",
+    "saveAndSend": "保存并发送",
+    "stopAndSend": "停止并发送",
+    "editHint": "聊天将回退到此消息。原对话保留在聊天记录中，项目更改也会保留。",
     "presets": "预设",
     "insertPreset": "插入可编辑的英文提示词",
     "polish": "润色英文对白",

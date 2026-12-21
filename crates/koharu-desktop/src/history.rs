@@ -81,7 +81,7 @@ pub struct Transcript {
     entries: Vec<Entry>,
     live: Vec<String>,
     older: bool,
-    through: i64,
+    pub through: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,10 +145,17 @@ struct Head {
     live: HashSet<String>,
 }
 
-pub(crate) enum Open {
+pub(crate) enum Open<'a> {
     Current,
     New,
     Select(String),
+    Edit {
+        source: &'a Chat,
+        target: &'a str,
+        run: &'a str,
+        prompt: &'a str,
+        model: &'a str,
+    },
 }
 
 /// A failed write stays queued in the app even if the project closes.
@@ -207,6 +214,12 @@ impl History {
                     chat TEXT NOT NULL REFERENCES chats(id), seq INTEGER NOT NULL,
                     run TEXT NOT NULL, at INTEGER NOT NULL, sent INTEGER NOT NULL,
                     event BLOB NOT NULL, PRIMARY KEY(chat,seq)
+                );
+                CREATE TABLE IF NOT EXISTS turn_states(
+                    run TEXT PRIMARY KEY, messages BLOB NOT NULL, task BLOB NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS message_bodies(
+                    hash BLOB PRIMARY KEY, body BLOB NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS intents(
                     chat TEXT PRIMARY KEY REFERENCES chats(id),run TEXT NOT NULL,payload BLOB NOT NULL
@@ -271,6 +284,26 @@ impl History {
                             .context("settled turn has no task")?
                             .clone(),
                     };
+                    // Each settled request can be a branch point. Share messages
+                    // across windows rather than copying every image for every turn.
+                    let mut hashes = Vec::with_capacity(snapshot.messages.len());
+                    let mut store = tx.prepare_cached(
+                        "INSERT INTO message_bodies(hash,body) VALUES(?,?) ON CONFLICT(hash) DO NOTHING"
+                    )?;
+                    for message in &snapshot.messages {
+                        let bytes = serde_json::to_vec(message)?;
+                        let hash = Hash::of(&bytes);
+                        store.execute(params![hash.as_bytes(), bytes])?;
+                        hashes.push(hash);
+                    }
+                    tx.execute(
+                        "INSERT INTO turn_states(run,messages,task) VALUES(?,?,?)",
+                        params![
+                            entry.run,
+                            serde_json::to_vec(&hashes)?,
+                            serde_json::to_vec(&snapshot.task)?
+                        ],
+                    )?;
                     tx.execute(
                         "UPDATE chats SET checkpoint=?,context=? WHERE id=?",
                         params![through, serde_json::to_vec(&snapshot)?, write.chat],
@@ -331,10 +364,27 @@ impl History {
         Ok(())
     }
 
+    /// Only interrupt a running reply for a valid edit. The transaction
+    /// checks again after the worker and its last tool receipt have settled.
+    pub fn check_edit(&self, source: &Chat, target: &str, prompt: &str) -> Result<()> {
+        let mut db = self.db.lock();
+        edit_target(self.flush_db(&mut db)?, source, target, prompt)?;
+        Ok(())
+    }
+
     /// A new chat and its selection are one transaction. A failed decode,
     /// validation or write leaves the old selection untouched.
-    pub fn open(&self, session: &Session, open: Open) -> Result<(Arc<Chat>, Transcript)> {
+    pub fn open(&self, session: &Session, open: Open<'_>) -> Result<(Arc<Chat>, Transcript)> {
         let key = Key::of(session)?;
+        let references = if let Open::Edit { source, .. } = &open {
+            ensure!(
+                source.key == key && source.head.lock().live.is_empty(),
+                "chat is unavailable for editing"
+            );
+            Some(source.task.lock())
+        } else {
+            None
+        };
         // The same project may reopen while its last worker is winding down.
         // Keep its sequence and working context under the same owner.
         let mut closing = self.closing.lock();
@@ -352,7 +402,7 @@ impl History {
         let tx = self.flush_db(&mut db)?.transaction()?;
         let project = &key.project;
         let path = &key.path;
-        let id = match open {
+        let id = match &open {
             Open::Current => tx
                 .query_row(
                     "SELECT id FROM chats WHERE project=? AND path=? AND active=1",
@@ -360,8 +410,8 @@ impl History {
                     |row| row.get(0),
                 )
                 .optional()?,
-            Open::New => None,
-            Open::Select(id) => Some(id),
+            Open::New | Open::Edit { .. } => None,
+            Open::Select(id) => Some(id.clone()),
         };
         let id = if let Some(id) = id {
             let from: String = tx.query_row(
@@ -382,6 +432,92 @@ impl History {
             )?;
             id
         };
+        let mut replacement = None;
+        let mut recovery = None;
+        if let Open::Edit {
+            source,
+            target,
+            run,
+            prompt,
+            model,
+        } = open
+        {
+            let (cut, selection) = edit_target(&tx, source, target, prompt)?;
+            // Responses can finish after a correction was sent. Copy complete
+            // earlier requests, including late receipts, never a raw sequence slice.
+            tx.execute(
+                "INSERT INTO entries(chat,seq,run,at,sent,event)
+                 SELECT ?1,e.seq,e.run,e.at,e.sent,e.event FROM entries s
+                 JOIN entries e ON e.chat=s.chat AND e.run=s.run
+                 WHERE s.chat=?2 AND s.sent=1 AND s.seq<?3",
+                params![id, source.id, cut],
+            )?;
+            let prior: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT seq,run FROM entries WHERE chat=? AND sent=1 ORDER BY seq DESC LIMIT 1",
+                    [&id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let mut base = Task::default();
+            if let Some((through, prior)) = prior {
+                let state: Option<(Vec<u8>, Vec<u8>)> = tx
+                    .query_row(
+                        "SELECT messages,task FROM turn_states WHERE run=?",
+                        [prior],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((hashes, task)) = state {
+                    base = serde_json::from_slice(&task)?;
+                    let mut lookup = tx.prepare("SELECT body FROM message_bodies WHERE hash=?")?;
+                    let mut messages = Vec::new();
+                    for hash in serde_json::from_slice::<Vec<Hash>>(&hashes)? {
+                        let bytes: Vec<u8> =
+                            lookup.query_row([hash.as_bytes()], |row| row.get(0))?;
+                        ensure!(Hash::of(&bytes) == hash, "damaged message in saved turn");
+                        messages.push(serde_json::from_slice(&bytes)?);
+                    }
+                    let saved = Checkpoint {
+                        messages,
+                        task: base.clone(),
+                    };
+                    tx.execute(
+                        "UPDATE chats SET checkpoint=?,context=? WHERE id=?",
+                        params![through, serde_json::to_vec(&saved)?, id],
+                    )?;
+                } else {
+                    // An older or interrupted exchange may have only a transcript.
+                    // Recover its dialogue below, never later instructions or progress.
+                    recovery = Some(Recovery::Rebuilt);
+                }
+            }
+            base.inherit_references(references.as_deref().context("missing source chat")?);
+            if recovery.is_some() {
+                let first: Vec<u8> = tx.query_row(
+                    "SELECT event FROM entries WHERE chat=? AND sent=1 ORDER BY seq LIMIT 1",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                let AgentEvent::Sent { selection, .. } = serde_json::from_slice(&first)? else {
+                    anyhow::bail!("missing initial selection")
+                };
+                base.begin(&session.project(), selection)?;
+            }
+            base.begin(&session.project(), selection.clone())?;
+            tx.execute(
+                "UPDATE chats SET task=?,title=substr(?,1,96),model=? WHERE id=?",
+                params![serde_json::to_vec(&base)?, prompt, model, id],
+            )?;
+            replacement = Some((
+                run,
+                AgentEvent::Sent {
+                    prompt: prompt.to_owned(),
+                    model: model.to_owned(),
+                    selection,
+                },
+            ));
+        }
         tx.execute(
             "UPDATE chats SET active=0 WHERE project=? AND path=? AND active=1",
             params![project, path],
@@ -394,7 +530,6 @@ impl History {
             "SELECT checkpoint,context,(SELECT coalesce(max(seq),0) FROM entries WHERE chat=?) FROM chats WHERE id=?",
             params![id, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        let mut recovery = None;
         let mut context = Context::default();
         let mut settled = None;
         if let Some(saved) = saved {
@@ -499,6 +634,22 @@ impl History {
             }
         }
         drop(requests);
+        let mut live = HashSet::new();
+        if let Some((run, event)) = replacement {
+            ensure!(
+                recovery != Some(Recovery::ReadOnly),
+                "cannot edit a damaged conversation"
+            );
+            if let AgentEvent::Sent { prompt, .. } = &event {
+                task.instruction(prompt);
+            }
+            seq += 1;
+            tx.execute(
+                "INSERT INTO entries(chat,seq,run,at,sent,event) VALUES(?,?,?,?,1,?)",
+                params![id, seq, run, now(), serde_json::to_vec(&event)?],
+            )?;
+            live.insert(run.to_owned());
+        }
         let chat = Arc::new(Chat {
             recovery,
             session: Uuid::now_v7().to_string(),
@@ -509,10 +660,7 @@ impl History {
                 context,
                 ..Default::default()
             }),
-            head: Mutex::new(Head {
-                seq,
-                ..Head::default()
-            }),
+            head: Mutex::new(Head { seq, live }),
         });
         let snapshot = transcript(&tx, &chat, &chat.head.lock(), None)?;
         tx.commit()?;
@@ -583,6 +731,39 @@ impl History {
             unsaved,
         }
     }
+}
+
+fn edit_target(
+    db: &Connection,
+    source: &Chat,
+    target: &str,
+    prompt: &str,
+) -> Result<(i64, Selection)> {
+    ensure!(
+        source.recovery != Some(Recovery::ReadOnly),
+        "chat is read only"
+    );
+    let (cut, bytes): (i64, Vec<u8>) = db
+        .query_row(
+            "SELECT e.seq,e.event FROM entries e JOIN chats c ON c.id=e.chat
+         WHERE c.id=? AND c.active=1 AND e.run=? AND e.sent=1",
+            params![source.id, target],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .context("the message is no longer in the active chat")?;
+    let AgentEvent::Sent {
+        selection,
+        prompt: original,
+        ..
+    } = serde_json::from_slice(&bytes)?
+    else {
+        anyhow::bail!("only user messages can be edited")
+    };
+    ensure!(
+        !prompt.trim().is_empty() && prompt.trim() != original.trim(),
+        "enter a changed message"
+    );
+    Ok((cut, selection))
 }
 
 fn now() -> i64 {
@@ -930,10 +1111,95 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        let (_, previous) = history
+        let (restored, previous) = history
             .open(&tools.session().lock(), Open::Select(chat_id))
             .unwrap();
         assert_eq!(previous.entries.len() as i64, entries);
+
+        // A later review advances progress. Editing that request must keep
+        // the earlier work, the user's manual correction and the send selection.
+        let tools = tools.for_chat(restored.task.clone());
+        let scene = tools.session().lock().project();
+        let page = scene.pages().nth(7).unwrap().id;
+        let selection = Selection {
+            page: Some(page),
+            pages: vec![page],
+            ..Default::default()
+        };
+        restored
+            .task
+            .lock()
+            .begin(&scene, selection.clone())
+            .unwrap();
+        let sent = history.record(
+            &restored,
+            "later",
+            AgentEvent::Sent {
+                prompt: "Review the next page".into(),
+                model: "local".into(),
+                selection,
+            },
+            None,
+        );
+        let model = MockCompletionModel::from_stream_turns([
+            vec![
+                Stream::tool_call("read", "get_texts", json!({"start":16,"end":16})),
+                Stream::final_response_with_default_usage(),
+            ],
+            vec![
+                Stream::tool_call("review", "mark_reviewed", json!({"reviewed":[[16,16]]})),
+                Stream::final_response_with_default_usage(),
+            ],
+            vec![
+                Stream::text("Done."),
+                Stream::final_response_with_default_usage(),
+            ],
+        ]);
+        let mut agent = Agent::new(
+            tools.clone(),
+            Tools::panel_toolset(),
+            model.erase(),
+            restored.work.lock().await.context.clone(),
+        );
+        let answer = agent
+            .run("Review the next page", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let end = history.record(
+            &restored,
+            "later",
+            AgentEvent::Completed { answer },
+            Some((sent.entry.seq, agent.context().clone())),
+        );
+        assert!(end.unsaved.is_none());
+        assert_eq!(
+            tools.context().unwrap()["task"]["progress"]["remaining"],
+            json!([[8, 8], [17, 60]])
+        );
+        let revision = tools.session().lock().history().current;
+        let (edited, _) = history
+            .open(
+                &tools.session().lock(),
+                Open::Edit {
+                    source: &restored,
+                    target: "later",
+                    run: "retry",
+                    model: "local",
+                    prompt: "Reconsider the selected page",
+                },
+            )
+            .unwrap();
+        let revised = tools
+            .clone()
+            .for_chat(edited.task.clone())
+            .context()
+            .unwrap();
+        assert_eq!(
+            revised["task"]["progress"]["remaining"],
+            json!([[8, 8], [16, 60]])
+        );
+        assert_eq!(revised["task"]["selection_at_send"]["page"], "p8");
+        assert_eq!(tools.session().lock().history().current, revision);
     }
 
     #[tokio::test]
@@ -1206,6 +1472,218 @@ mod tests {
         ).unwrap();
         assert!(history.open(&reopened, Open::New).is_err());
         assert_eq!(history.open(&reopened, Open::Current).unwrap().1.id, id);
+    }
+
+    #[tokio::test]
+    async fn editing_a_correction_keeps_the_prior_turn_including_its_late_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = chapter(&dir.path().join("chapter.khr"), 3);
+        let path = dir.path().join("chat.sqlite");
+        let history = History::new(path.clone());
+        let (original, _) = history.open(&session, Open::Current).unwrap();
+        let scene = session.project();
+        let pages = scene.pages().map(|p| p.id).collect::<Vec<_>>();
+        let selected = Selection {
+            page: Some(pages[1]),
+            pages: vec![pages[1]],
+            ..Default::default()
+        };
+        original
+            .task
+            .lock()
+            .begin(&scene, Selection::default())
+            .unwrap();
+        let first = send(&history, &original, "keep");
+        assert!(history.check_edit(&original, "missing", "new").is_err());
+        assert!(history.check_edit(&original, "keep", "  keep  ").is_err());
+        assert!(history.check_edit(&original, "keep", "  ").is_err());
+        history.check_edit(&original, "keep", "new").unwrap();
+        let second = history
+            .record(
+                &original,
+                "replace",
+                AgentEvent::Sent {
+                    prompt: "obsolete".into(),
+                    model: "old".into(),
+                    selection: selected.clone(),
+                },
+                None,
+            )
+            .entry
+            .seq;
+        let mut context = Context::default();
+        context.record([(
+            vec![
+                Message::user("keep"),
+                Message::assistant("prior model memory"),
+            ],
+            Usage::default(),
+        )]);
+        let late = history.record(
+            &original,
+            "keep",
+            AgentEvent::Stopped,
+            Some((first, context.clone())),
+        );
+        assert!(late.unsaved.is_none());
+        original
+            .task
+            .lock()
+            .begin(&scene, selected.clone())
+            .unwrap();
+        context.record([(
+            vec![
+                Message::user("obsolete"),
+                Message::assistant("discarded reply"),
+            ],
+            Usage::default(),
+        )]);
+        let end = history.record(
+            &original,
+            "replace",
+            AgentEvent::Completed {
+                answer: "discarded reply".into(),
+            },
+            Some((second, context)),
+        );
+        assert!(end.unsaved.is_none());
+        send(&history, &original, "later instruction");
+        history.record(
+            &original,
+            "later instruction",
+            AgentEvent::OutputLimit,
+            None,
+        );
+        let revision = session.history().current;
+        let (branch, saved) = history
+            .open(
+                &session,
+                Open::Edit {
+                    source: &original,
+                    target: "replace",
+                    run: "revised",
+                    prompt: "new question",
+                    model: "new/local",
+                },
+            )
+            .unwrap();
+        assert_ne!(saved.id, original.id);
+        assert_ne!(saved.session, original.session);
+        assert_eq!(saved.live, ["revised"]);
+        assert_eq!(saved.entries.len(), 3);
+        assert_eq!(saved.entries[1].seq, late.entry.seq);
+        assert!(
+            matches!(&saved.entries[2].event,AgentEvent::Sent{prompt,model,selection} if prompt=="new question" && model=="new/local" && *selection==selected)
+        );
+        let messages = format!("{:?}", branch.work.lock().await.context.messages());
+        assert!(messages.contains("prior model memory"));
+        for absent in [
+            "obsolete",
+            "discarded reply",
+            "later instruction",
+            "new question",
+        ] {
+            assert!(!messages.contains(absent), "{messages}");
+        }
+        assert_eq!(session.history().current, revision);
+        assert_eq!(
+            history
+                .db
+                .lock()
+                .connection
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT count(*) FROM message_bodies", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+        // Crash after acceptance but before the first streamed response.
+        drop(history);
+        let history = History::new(path);
+        let (active, restored) = history.open(&session, Open::Current).unwrap();
+        assert_eq!(restored.id, saved.id);
+        let messages = format!("{:?}", active.work.lock().await.context.messages());
+        assert_eq!(messages.matches("new question").count(), 1);
+        assert!(!messages.contains("obsolete"));
+        let (_, untouched) = history
+            .open(&session, Open::Select(original.id.clone()))
+            .unwrap();
+        assert_eq!(untouched.entries.len(), 6);
+        assert!(
+            matches!(&untouched.entries[3].event,AgentEvent::Completed{answer} if answer=="discarded reply")
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_an_older_page_is_atomic_and_never_inherits_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(dir.path().join("chat.sqlite"));
+        let session = chapter(&dir.path().join("chapter.khr"), 1);
+        let (chat, _) = history.open(&session, Open::Current).unwrap();
+        for i in 0..=PAGE + 1 {
+            let run = format!("old {i}");
+            send(&history, &chat, &run);
+            history.record(
+                &chat,
+                &run,
+                AgentEvent::Completed {
+                    answer: format!("answer {i}"),
+                },
+                None,
+            );
+        }
+        assert!(history.read(&chat, None).unwrap().older);
+        let edit = |target| {
+            history.open(
+                &session,
+                Open::Edit {
+                    source: &chat,
+                    target,
+                    run: "new",
+                    prompt: "rewrite",
+                    model: "chosen",
+                },
+            )
+        };
+        assert!(edit("missing").is_err());
+        history.db.lock().connection.as_ref().unwrap().execute_batch(
+            "CREATE TRIGGER disk_full BEFORE INSERT ON entries WHEN new.run='new' BEGIN SELECT RAISE(ABORT,'disk full'); END;"
+        ).unwrap();
+        assert!(edit("old 1").is_err());
+        assert_eq!(history.open(&session, Open::Current).unwrap().1.id, chat.id);
+        history
+            .db
+            .lock()
+            .connection
+            .as_ref()
+            .unwrap()
+            .execute_batch("DROP TRIGGER disk_full")
+            .unwrap();
+        let (branch, snapshot) = edit("old 1").unwrap();
+        assert_eq!(snapshot.chats.len(), 2);
+        assert_eq!(snapshot.entries.len(), 3);
+        let context = format!("{:?}", branch.work.lock().await.context.messages());
+        assert!(context.contains("answer 0"));
+        assert!(!context.contains("old 1"));
+        assert_eq!(snapshot.recovery, Some(Recovery::Rebuilt));
+        assert!(edit("old 0").is_err());
+        history.record(&branch, "new", AgentEvent::Stopped, None);
+        let (empty, snapshot) = history
+            .open(
+                &session,
+                Open::Edit {
+                    source: &branch,
+                    target: "old 0",
+                    run: "another",
+                    prompt: "restart",
+                    model: "chosen",
+                },
+            )
+            .unwrap();
+        assert_eq!(snapshot.entries.len(), 1);
+        assert!(empty.work.lock().await.context.messages().is_empty());
+        assert_eq!(snapshot.chats.len(), 3);
     }
 
     #[test]

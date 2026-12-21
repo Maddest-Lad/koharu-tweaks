@@ -22,6 +22,10 @@
     "waitingForConnection": "En attente de la connexion…"
   },
   "agent": {
+    "editMessage": "Modifier le message",
+    "saveAndSend": "Enregistrer et envoyer",
+    "stopAndSend": "Arrêter et envoyer",
+    "editHint": "La conversation reprendra ici. L’original restera dans l’historique. Les modifications du projet seront conservées.",
     "presets": "Préréglages",
     "insertPreset": "Insérer une consigne modifiable en anglais",
     "polish": "Améliorer les dialogues anglais",

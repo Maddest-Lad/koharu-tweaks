@@ -22,6 +22,10 @@
     "waitingForConnection": "正在等待連線…"
   },
   "agent": {
+    "editMessage": "編輯訊息",
+    "saveAndSend": "儲存並傳送",
+    "stopAndSend": "停止並傳送",
+    "editHint": "對話將回到這則訊息。原始對話會保留在聊天記錄中，專案的變更也會保留。",
     "presets": "預設",
     "insertPreset": "插入可編輯的英文提示詞",
     "polish": "潤飾英文對白",

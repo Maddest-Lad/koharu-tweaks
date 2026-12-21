@@ -22,6 +22,10 @@
     "waitingForConnection": "接続を待っています…"
   },
   "agent": {
+    "editMessage": "メッセージを編集",
+    "saveAndSend": "保存して送信",
+    "stopAndSend": "停止して送信",
+    "editHint": "このメッセージまで会話を戻します。元の会話は履歴に残り、プロジェクトの変更も保持されます。",
     "presets": "プリセット",
     "insertPreset": "編集可能な英語の指示を挿入",
     "polish": "英語の台詞を自然に整える",

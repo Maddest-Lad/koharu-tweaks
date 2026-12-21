@@ -22,6 +22,10 @@
     "waitingForConnection": "Waiting for the connection…"
   },
   "agent": {
+    "editMessage": "Edit message",
+    "saveAndSend": "Save & send",
+    "stopAndSend": "Stop & send",
+    "editHint": "Rewinds the chat to this message. The original stays in Chat history. Project changes are kept.",
     "presets": "Presets",
     "insertPreset": "Insert an editable English prompt",
     "polish": "Polish English dialogue",

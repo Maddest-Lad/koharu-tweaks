@@ -13,6 +13,7 @@ import {
   type Selection,
 } from '@koharu/ipc/protocol'
 
+import i18n from './i18n'
 import { queryClient, refresh } from './queries'
 
 /** The transcript is local to the project. Model context may be much shorter. */
@@ -33,7 +34,7 @@ export type Part =
     }
 
 export type Turn =
-  | { id: string; role: 'user'; text: string }
+  | { id: string; role: 'user'; run: string; text: string }
   | {
       id: string
       role: 'assistant'
@@ -51,6 +52,7 @@ interface Conversation {
   model: string | null
   chats: ChatInfo[]
   turns: Turn[]
+  editing: { run: string; text: string; error?: string } | null
   prompt: string
   through: number
   first: number | null
@@ -67,6 +69,7 @@ export const useConversation = create<Conversation>()(() => ({
   model: null,
   chats: [],
   turns: [],
+  editing: null,
   prompt: '',
   through: 0,
   first: null,
@@ -185,7 +188,7 @@ function append(turns: Turn[], { event, run, at }: Entry): Turn[] {
   if (event.type === 'sent') {
     return [
       ...turns,
-      { id: run + '-user', role: 'user', text: event.prompt },
+      { id: run + '-user', role: 'user', run, text: event.prompt },
       { id: run, role: 'assistant', parts: [], state: 'running', model: event.model },
     ]
   }
@@ -277,17 +280,38 @@ export function closeConversation(): void {
   useConversation.setState(useConversation.getInitialState())
 }
 
-/** Read the active chat, or select one (null creates a new chat). */
-export async function restoreConversation(select?: string | null): Promise<void> {
-  const active = ++generation
+/** A new chat, a history selection and a replacement message all change
+ * the session. Buffer stream events until its initial snapshot arrives. */
+export async function restoreConversation(
+  select?: string | null | { edit: string; message: string; model: string },
+): Promise<void> {
   const state = useConversation.getState()
+  const edit = typeof select === 'object' && select !== null
+  if (
+    edit &&
+    (state.loading ||
+      state.submitting ||
+      state.unsaved ||
+      state.recovery === 'read_only' ||
+      !state.session ||
+      state.editing?.run !== select.edit)
+  )
+    return
+  const active = ++generation
   loading = []
   useConversation.setState({ loading: true })
   try {
-    const snapshot =
-      select === undefined
-        ? await commands.getAgentHistory(null, null)
-        : await commands.selectAgentChat(state.session!, select)
+    let snapshot: Transcript | null
+    if (select === undefined) snapshot = await commands.getAgentHistory(null, null)
+    else if (typeof select === 'string' || select === null)
+      snapshot = await commands.selectAgentChat(state.session!, select)
+    else {
+      const result = await commands.runAgent(state.session!, select.message, select.model, {
+        edit: select.edit,
+      })
+      if (!result.edited) throw new Error(i18n.t('agent.historyError'))
+      snapshot = result.edited
+    }
     if (active !== generation) return
     if (!snapshot) {
       closeConversation()
@@ -308,13 +332,21 @@ export async function restoreConversation(select?: string | null): Promise<void>
       first: entries[0]?.seq ?? null,
       through,
       older,
-      prompt: same ? useConversation.getState().prompt : '',
+      prompt: same || edit ? useConversation.getState().prompt : '',
+      editing: same ? useConversation.getState().editing : null,
       submitting: same ? useConversation.getState().submitting : 0,
     })
     if (same) refreshAgentProgress()
     loading.push(...late)
   } catch (error) {
-    if (active === generation) useConversation.setState({ unsaved: String(error) })
+    if (active !== generation) return
+    // A rejected edit did not switch chats. Retrying in place also keeps
+    // messages loaded from older pages and their draft available.
+    if (edit && state.editing) {
+      useConversation.setState({ editing: { ...state.editing, error: String(error) } })
+    } else {
+      useConversation.setState({ unsaved: String(error) })
+    }
   } finally {
     if (active === generation) {
       const buffered = loading
@@ -369,7 +401,7 @@ export function submitMessage(
   sending = sending.then(async () => {
     if (useConversation.getState().session !== session) return
     try {
-      const run = await commands.runAgent(session, message, model, selection)
+      const { run } = await commands.runAgent(session, message, model, { selection })
       if (request.stopped) await commands.stopAgent(session, run)
     } catch (error) {
       useConversation.setState((state) =>

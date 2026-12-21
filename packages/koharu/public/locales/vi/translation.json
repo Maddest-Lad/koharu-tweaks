@@ -22,6 +22,10 @@
     "waitingForConnection": "Đang chờ kết nối…"
   },
   "agent": {
+    "editMessage": "Sửa tin nhắn",
+    "saveAndSend": "Lưu và gửi",
+    "stopAndSend": "Dừng và gửi",
+    "editHint": "Cuộc trò chuyện sẽ quay lại tin nhắn này. Bản gốc vẫn nằm trong lịch sử. Các thay đổi của dự án được giữ nguyên.",
     "presets": "Mẫu lệnh",
     "insertPreset": "Chèn lời nhắc tiếng Anh có thể sửa",
     "polish": "Trau chuốt lời thoại tiếng Anh",
