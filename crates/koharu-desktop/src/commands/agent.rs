@@ -11,10 +11,15 @@ use anyhow::Context as _;
 use koharu_agent::{Agent, AgentConfig, Tools};
 use koharu_llm::{Context, Size};
 use rig_agent::tool::ToolSet;
+use rig_core::{
+    completion::{Message, Usage},
+    driver::DynModel,
+    operation::Completion,
+};
 use serde::Serialize;
 use specta::Type;
 use tauri::{State, ipc::Channel};
-use tokio_util::task::AbortOnDropHandle;
+use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use super::{Result, export::Export, import::Import};
@@ -30,6 +35,12 @@ pub(crate) fn toolset() -> ToolSet {
     toolset.add_tool(Import);
     toolset.add_tool(Export);
     toolset
+}
+
+#[derive(Default)]
+pub(crate) struct Conversation {
+    context: Context,
+    connection: Option<(String, DynModel<Completion>)>,
 }
 
 /// What an agent run tells the panel: the agent's events as they come, then
@@ -53,30 +64,61 @@ pub async fn run_agent(
     prompt: String,
     on_event: Channel<AgentEvent>,
 ) -> Result<u64> {
-    let config: AgentConfig = koharu_config::get()?;
-    let model = config
-        .model
-        .clone()
-        .context("no agent model is set in the preferences")?;
-    let span = tracing::info_span!("agent run", sentry.op = "agent.run", model,);
     let id = RUNS.fetch_add(1, Ordering::Relaxed) + 1;
     let mut project = app.project.lock();
     let project = project.as_mut().context("no project is open")?;
     let running = Arc::clone(&app);
-    let task = tokio::spawn(
+    let conversation = Arc::clone(&project.conversation);
+    let tools = app.tools(project);
+    let stop = CancellationToken::new();
+    project.run = Some((id, stop.clone().drop_guard()));
+    let span = tracing::info_span!("agent run", sentry.op = "agent.run", id);
+    tokio::spawn(
         async move {
             let events = on_event.clone();
+            let mut chat = conversation.lock().await;
             let result = async {
-                let conversation = conversation(&running, &model).await?;
-                let mut agent = conversation.lock().await;
+                let connected = async {
+                    let config: AgentConfig = koharu_config::get()?;
+                    let model = config
+                        .model
+                        .clone()
+                        .context("no agent model is set in the preferences")?;
+                    if let Some((name, connected)) = &chat.connection
+                        && name == &model
+                    {
+                        return anyhow::Ok((config, connected.clone()));
+                    }
+                    let connected = koharu_llm::connect(&model, Size::AGENT).await?;
+                    chat.connection = Some((model, connected.clone()));
+                    Ok((config, connected))
+                };
+                let connection = tokio::select! {
+                    _ = stop.cancelled() => Err(anyhow::anyhow!("interrupted")),
+                    result = connected => result,
+                };
+                let (config, connected) = match connection {
+                    Ok(value) => value,
+                    Err(error) => {
+                        chat.context.record([(
+                            vec![
+                                Message::user(prompt),
+                                Message::assistant("[Interrupted before generation.]"),
+                            ],
+                            Usage::default(),
+                        )]);
+                        return Err(error);
+                    }
+                };
+                let mut agent = Agent::new(tools, toolset(), connected, chat.context.clone());
                 agent.set_config(config);
-                anyhow::Ok(
-                    agent
-                        .run(&prompt, move |event| {
-                            let _ = events.send(AgentEvent::Event { event });
-                        })
-                        .await?,
-                )
+                let result = agent
+                    .run(&prompt, stop, move |event| {
+                        let _ = events.send(AgentEvent::Event { event });
+                    })
+                    .await;
+                chat.context = agent.context().clone();
+                result
             }
             .await;
             let _ = on_event.send(match result {
@@ -88,14 +130,11 @@ pub async fn run_agent(
             if let Some(project) = running.project.lock().as_mut()
                 && project.run.as_ref().is_some_and(|(going, _)| *going == id)
             {
-                // The task is past its last await, so its own abort is moot.
                 project.run = None;
             }
         }
         .instrument(span),
     );
-    // The run it replaces is aborted as its handle drops.
-    project.run = Some((id, AbortOnDropHandle::new(task)));
     Ok(id)
 }
 
@@ -116,36 +155,6 @@ pub fn stop_agent(app: State<'_, Arc<App>>, run: u64) {
 pub fn reset_agent(app: State<'_, Arc<App>>) {
     if let Some(project) = app.project.lock().as_mut() {
         project.run = None;
-        project.conversation = None;
+        project.conversation = Default::default();
     }
-}
-
-/// The open project's conversation with the agent on `model`, made on its
-/// first run.
-async fn conversation(app: &App, model: &str) -> anyhow::Result<Arc<tokio::sync::Mutex<Agent>>> {
-    let (session, tools) = {
-        let project = app.project.lock();
-        let project = project.as_ref().context("no project is open")?;
-        if let Some((made, conversation)) = &project.conversation
-            && made == model
-        {
-            return Ok(Arc::clone(conversation));
-        }
-        (Arc::clone(&project.session), app.tools(project))
-    };
-    let connected = koharu_llm::connect(model, Size::AGENT).await?;
-    let conversation = Arc::new(tokio::sync::Mutex::new(Agent::new(
-        tools,
-        toolset(),
-        connected,
-        Context::default(),
-    )));
-    // Kept only while its project is still the open one: one made during a
-    // close goes with the run that made it.
-    if let Some(project) = app.project.lock().as_mut()
-        && Arc::ptr_eq(&project.session, &session)
-    {
-        project.conversation = Some((model.to_owned(), Arc::clone(&conversation)));
-    }
-    Ok(conversation)
 }

@@ -16,13 +16,14 @@ use rig_agent::{
     agent::{
         AgentBuilder, AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction,
         DispatchEvent, HookContext, InvalidToolCallAction, InvalidToolCallContext,
-        InvalidToolCallReason, MultiTurnStreamItem, OutcomeAction, OutcomeEvent, RequestPatch,
+        InvalidToolCallReason, ModelTurnAction, ModelTurnFinished, MultiTurnStreamItem,
+        OutcomeAction, OutcomeEvent, RequestPatch, RunSettled,
     },
     completion::PromptError,
     tool::{ToolSet, server::ToolServer},
 };
 use rig_core::{
-    completion::{Document, GenerationOptions, Message, Reasoning, Usage},
+    completion::{Document, FinishReason, GenerationOptions, Message, Reasoning, Usage},
     driver::DynModel,
     effect::{Answered, EffectKind},
     operation::Completion,
@@ -31,6 +32,7 @@ use rig_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use koharu_llm::{Context, KOHARU};
 
@@ -66,17 +68,52 @@ impl koharu_config::Section for AgentConfig {
 }
 
 /// What the agent panel shows while a run goes on.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[derive(specta::Type)]
 pub enum Event {
-    Text { delta: String },
-    Reasoning { delta: String },
-    ToolStarted { tool: String, arguments: Value },
-    ToolFinished { tool: String, error: Option<String> },
+    Text {
+        delta: String,
+    },
+    Reasoning {
+        delta: String,
+    },
+    ToolStarted {
+        call: u64,
+        tool: String,
+        arguments: Value,
+    },
+    ToolFinished {
+        call: u64,
+        tool: String,
+        result: Option<Value>,
+        error: Option<String>,
+    },
 }
 
 type Events = Arc<dyn Fn(Event) + Send + Sync>;
+
+/// Rig runs this agent's tools sequentially. Keep the current dispatch alive
+/// until its worker has reported the effect, even if the panel disconnects.
+pub(crate) struct Execution {
+    pub(crate) stop: CancellationToken,
+    batch: AtomicBool,
+    pending: parking_lot::Mutex<Option<(u64, String)>>,
+    events: Events,
+}
+
+impl Execution {
+    pub(crate) fn finish(&self, result: Option<Value>, error: Option<String>) {
+        if let Some((call, tool)) = self.pending.lock().take() {
+            (self.events)(Event::ToolFinished {
+                call,
+                tool,
+                result,
+                error,
+            });
+        }
+    }
+}
 
 /// The agent's conversation about one open project, on one model.
 pub struct Agent {
@@ -121,38 +158,70 @@ impl Agent {
         self.config = config;
     }
 
-    /// Runs `prompt` until the model answers without tools, and answers with
-    /// its last text. `events` hears the run as it goes. Dropping the future
-    /// cancels the run; an edit already applying finishes on its own thread,
-    /// whole.
+    /// Stop interrupts generation, but lets a tool already applying finish.
     pub async fn run(
         &mut self,
         prompt: &str,
+        stop: CancellationToken,
         events: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<String> {
-        let events: Events = Arc::new(events);
-        match self.attempt(prompt, &events).await {
-            Err(Failure::Overflow(_)) => {
-                self.context.compact(&self.model).await?;
-                self.attempt(prompt, &events)
-                    .await
-                    .map_err(|failure| match failure {
-                        Failure::Overflow(error) | Failure::Other(error) => error,
-                    })
+        let execution = Arc::new(Execution {
+            stop,
+            batch: AtomicBool::new(false),
+            pending: parking_lot::Mutex::new(None),
+            events: Arc::new(events),
+        });
+        let mut retry = true;
+        loop {
+            let run = Arc::new(Mutex::new(Run {
+                context: self.context.clone(),
+                earlier: self.context.messages().len(),
+                seen: 0,
+                prompt: Some(Message::user(prompt)),
+                partial: String::new(),
+                usage: Usage::default(),
+            }));
+            let result = self.attempt(prompt, &execution, &run).await;
+            let mut run = run.lock().await;
+            let error = match result {
+                Ok(answer) => {
+                    self.context = std::mem::take(&mut run.context);
+                    return Ok(answer);
+                }
+                Err(Failure::Overflow(error)) if retry && !execution.stop.is_cancelled() => {
+                    retry = false;
+                    // Only compact the prefix. Rig will add this same prompt once.
+                    let compact = tokio::select! {
+                        _ = execution.stop.cancelled() => Err(error),
+                        result = self.context.compact(&self.model) => result,
+                    };
+                    match compact {
+                        Ok(()) => continue,
+                        Err(error) => error,
+                    }
+                }
+                Err(Failure::Overflow(error) | Failure::Other(error)) => error,
+            };
+            if let Some(prompt) = run.prompt.take() {
+                run.record(vec![prompt]);
             }
-            Err(Failure::Other(error)) => Err(error),
-            Ok(answer) => Ok(answer),
+            let note = format!(
+                "[Interrupted. Check the current project before continuing. Do not repeat completed actions.]\n{}",
+                run.partial
+            );
+            run.record(vec![Message::assistant(note)]);
+            self.context = std::mem::take(&mut run.context);
+            return Err(error);
         }
     }
 
-    async fn attempt(&mut self, prompt: &str, events: &Events) -> Result<String, Failure> {
+    async fn attempt(
+        &self,
+        prompt: &str,
+        execution: &Arc<Execution>,
+        run: &Arc<Mutex<Run>>,
+    ) -> Result<String, Failure> {
         let acted = Arc::new(AtomicBool::new(false));
-        let earlier = self.context.messages().len();
-        let run = Arc::new(Mutex::new(Run {
-            context: self.context.clone(),
-            seen: earlier,
-            usage: Usage::default(),
-        }));
         let toolset = self.toolset.clone();
         let calls = Calls {
             schemas: toolset
@@ -160,7 +229,7 @@ impl Agent {
                 .iter()
                 .map(|tool| (tool.name.as_str().to_owned(), tool.parameters.clone()))
                 .collect(),
-            events: Arc::clone(events),
+            execution: Arc::clone(execution),
             acted: Arc::clone(&acted),
         };
         let tools = ToolServer::new().run();
@@ -170,7 +239,8 @@ impl Agent {
             .tool_server_handle(tools)
             .add_hook(Window {
                 model: self.model.clone(),
-                run: Arc::clone(&run),
+                run: Arc::clone(run),
+                execution: Arc::clone(execution),
             })
             .add_hook(calls);
         if let Some(reasoning) = self.config.reasoning {
@@ -202,14 +272,28 @@ impl Agent {
                 text: self.tools.context().map_err(Failure::Other)?.to_string(),
                 additional_props: Default::default(),
             })
-            .tool_context(self.tools.tool_context())
+            .tool_context(self.tools.tool_context().with_scope(execution.clone()))
+            .tool_concurrency(1)
             // rig always has a limit, and its default of one ends a run at its
             // first tool call.
             .max_turns(usize::MAX)
             .max_invalid_tool_call_retries(2)
             .max_consecutive_malformed_tool_calls(2)
             .stream();
-        while let Some(item) = stream.next().await {
+        let mut draining = false;
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = execution.stop.cancelled(), if !draining => {
+                    if execution.batch.load(Ordering::Acquire) {
+                        draining = true;
+                        continue;
+                    }
+                    return Err(Failure::Other(anyhow!("interrupted")));
+                }
+                item = stream.next() => item,
+            };
+            let Some(item) = item else { break };
             let item = match item {
                 Ok(item) => item,
                 Err(error) if overflowed(&error) && !acted.load(Ordering::Relaxed) => {
@@ -221,22 +305,18 @@ impl Agent {
                 MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
                     text,
                     ..
-                })) => events(Event::Text { delta: text }),
+                })) => {
+                    run.lock().await.partial.push_str(&text);
+                    (execution.events)(Event::Text { delta: text });
+                }
                 MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
                     text,
                     ..
-                })) => events(Event::Reasoning { delta: text }),
+                })) => (execution.events)(Event::Reasoning { delta: text }),
                 // Every call tells its usage here, one rig asks again for
                 // included, which finishes no turn.
                 MultiTurnStreamItem::CompletionCall(call) => run.lock().await.usage = call.usage,
-                MultiTurnStreamItem::FinalResponse(response) => {
-                    let answer = response.output();
-                    let mut run = run.lock().await;
-                    let seen = run.seen - earlier;
-                    run.record(response.messages.into_iter().skip(seen).collect());
-                    self.context = run.context.clone();
-                    return Ok(answer);
-                }
+                MultiTurnStreamItem::FinalResponse(response) => return Ok(response.output()),
                 _ => {}
             }
         }
@@ -257,7 +337,7 @@ fn overflowed(error: &PromptError) -> bool {
 /// there back to the model, and tells the panel about the rest.
 struct Calls {
     schemas: HashMap<String, Value>,
-    events: Events,
+    execution: Arc<Execution>,
     /// Whether a call reached its tool, after which a run can't start over.
     acted: Arc<AtomicBool>,
 }
@@ -283,8 +363,15 @@ impl AgentHook for Calls {
         let EffectKind::ToolCall { name, args } = event.kind else {
             return DispatchAction::proceed();
         };
+        if self.execution.stop.is_cancelled() {
+            return DispatchAction::skip("interrupted before execution");
+        }
+        self.execution.batch.store(true, Ordering::Release);
+        let call = event.id.as_u64();
+        *self.execution.pending.lock() = Some((call, name.clone()));
         let arguments = serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.clone()));
-        (self.events)(Event::ToolStarted {
+        (self.execution.events)(Event::ToolStarted {
+            call,
             tool: name.clone(),
             arguments: arguments.clone(),
         });
@@ -294,10 +381,7 @@ impl AgentHook for Calls {
             .and_then(|schema| refusal(schema, &arguments));
         if let Some(refusal) = refusal {
             // A denied call has no outcome, so it finishes here.
-            (self.events)(Event::ToolFinished {
-                tool: name.clone(),
-                error: Some(refusal.clone()),
-            });
+            self.execution.finish(None, Some(refusal.clone()));
             return DispatchAction::skip(refusal);
         }
         self.acted.store(true, Ordering::Relaxed);
@@ -305,18 +389,23 @@ impl AgentHook for Calls {
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if let EffectKind::ToolCall { name, .. } = event.kind {
-            let error = match event.outcome {
+        if let EffectKind::ToolCall { .. } = event.kind {
+            let (value, error) = match event.outcome {
                 Ok(Answered::ToolResult { result }) => {
-                    result.error().map(|error| error.message().to_owned())
+                    let output = result.output();
+                    let value = output
+                        .as_json()
+                        .cloned()
+                        .or_else(|| output.as_text().map(Value::from));
+                    (
+                        value,
+                        result.error().map(|error| error.message().to_owned()),
+                    )
                 }
-                Ok(_) => None,
-                Err(report) => Some(report.to_string()),
+                Ok(_) => (None, None),
+                Err(report) => (None, Some(report.to_string())),
             };
-            (self.events)(Event::ToolFinished {
-                tool: name.clone(),
-                error,
-            });
+            self.execution.finish(value, error);
         }
         OutcomeAction::proceed()
     }
@@ -327,11 +416,16 @@ impl AgentHook for Calls {
 struct Window {
     model: DynModel<Completion>,
     run: Arc<Mutex<Run>>,
+    execution: Arc<Execution>,
 }
 
-/// A run's own copy of the conversation, which goes with a run that fails.
+/// The working prefix can shrink during compaction. Count messages in
+/// Rig's original log separately and keep its pending prompt out of the prefix.
 struct Run {
     context: Context,
+    earlier: usize,
+    prompt: Option<Message>,
+    partial: String,
     /// How much of rig's history of the run it has.
     seen: usize,
     /// What the last model call reported, which covers its reply.
@@ -355,17 +449,60 @@ impl AgentHook for Window {
         event: CompletionCallEvent<'_>,
     ) -> CompletionCallAction {
         let mut run = self.run.lock().await;
-        let gained = event.history.get(run.seen..).unwrap_or_default();
+        let gained = event
+            .history
+            .get(run.earlier + run.seen..)
+            .unwrap_or_default();
         run.record(
             gained
                 .iter()
                 .map(|message| Message::clone(message))
                 .collect(),
         );
-        run.context.fit(&self.model, event.prompt).await;
+        run.prompt = Some(event.prompt.clone());
+        run.partial.clear();
+        self.execution.batch.store(false, Ordering::Release);
+        tokio::select! {
+            biased;
+            _ = self.execution.stop.cancelled() => return CompletionCallAction::stop("interrupted"),
+            () = run.context.fit(&self.model, event.prompt) => (),
+        }
         let mut patch = RequestPatch::new();
         patch.history = Some(run.context.messages().to_vec());
         CompletionCallAction::patch(patch)
+    }
+
+    async fn on_model_turn_finished(
+        &self,
+        _: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> ModelTurnAction {
+        if matches!(event.finish_reason, Some(FinishReason::Length)) {
+            return ModelTurnAction::stop(
+                "finish_reason=Length: the model reached its output limit",
+            );
+        }
+        ModelTurnAction::Continue
+    }
+
+    async fn on_run_settled(&self, _: &HookContext, event: RunSettled<'_>) {
+        let mut run = self.run.lock().await;
+        let Some(messages) = event.messages.and_then(|messages| messages.get(run.seen..)) else {
+            return;
+        };
+        let mut gained: Vec<_> = messages
+            .iter()
+            .map(|message| Message::clone(message))
+            .collect();
+        // Never put an unanswered tool call back into a model request.
+        if matches!(gained.last(), Some(Message::Assistant(turn)) if turn.tool_calls().next().is_some())
+        {
+            gained.pop();
+        }
+        if !gained.is_empty() {
+            run.prompt = None;
+            run.record(gained);
+        }
     }
 }
 
@@ -375,8 +512,9 @@ mod tests {
 
     use rig_core::{
         catalog::ModelSpec,
+        operation::Finish,
         providers::registry::ProviderId,
-        test_utils::{MockCompletionModel, MockError, MockStreamEvent},
+        test_utils::{MockCompletionModel, MockError, MockStreamEvent, mock_final},
     };
 
     use super::*;
@@ -452,12 +590,16 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let heard = Arc::clone(&events);
         let answer = agent
-            .run("What is on the page?", move |event| {
-                heard
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(event);
-            })
+            .run(
+                "What is on the page?",
+                CancellationToken::new(),
+                move |event| {
+                    heard
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(event);
+                },
+            )
             .await
             .expect("an answer");
         assert_eq!(answer, "The page is empty.");
@@ -494,7 +636,7 @@ mod tests {
             Context::default(),
         );
         let answer = agent
-            .run("Read the page.", |_| {})
+            .run("Read the page.", CancellationToken::new(), |_| {})
             .await
             .expect("an answer");
         assert_eq!(answer, "Done.");
@@ -527,7 +669,7 @@ mod tests {
         context.record([(earlier, usage(10_000))]);
         let mut agent = Agent::new(tools, Tools::toolset(), model.clone().erase(), context);
         let answer = agent
-            .run("Read the page.", |_| {})
+            .run("Read the page.", CancellationToken::new(), |_| {})
             .await
             .expect("an answer");
         assert_eq!(answer, "Done.");
@@ -542,6 +684,197 @@ mod tests {
         assert_eq!(*kept[kept.len() - 4], Message::user("Read the page."));
     }
 
+    fn capped() -> Vec<MockStreamEvent> {
+        vec![
+            MockStreamEvent::reasoning("still thinking"),
+            MockStreamEvent::FinalResponse(Finish {
+                reason: Some(FinishReason::Length),
+                ..mock_final(Usage::default())
+            }),
+        ]
+    }
+
+    fn add_block(page: koharu_scene::PageId) -> Value {
+        json!({"label":"letter one","ops":[
+            {"op":"add_layer","id":"$line","page":page,"index":0,"layer":{"kind":"block","source":{}}},
+            {"op":"set_text","layer":"$line","text":"Saved!"}
+        ]})
+    }
+
+    #[tokio::test]
+    async fn continue_after_an_output_limit_keeps_the_request_and_one_edit() {
+        let (_dir, tools, page) = project();
+        let model = model(vec![
+            reply("Previous answer."),
+            call("edit-1", "edit", add_block(page)),
+            capped(),
+            capped(),
+            reply("Finished."),
+        ]);
+        let mut agent = Agent::new(
+            tools.clone(),
+            Tools::toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
+        agent
+            .run("Earlier question", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        for prompt in ["Review the chapter", "continue"] {
+            let error = agent
+                .run(prompt, CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("Length"), "{error:#}");
+        }
+        agent
+            .run("continue but keep names", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let history = format!("{:?}", model.requests()[4].chat_history);
+        for part in [
+            "Earlier question",
+            "Previous answer.",
+            "Review the chapter",
+            "Saved!",
+            "continue but keep names",
+        ] {
+            assert_eq!(history.matches(part).count(), 1, "{part}: {history}");
+        }
+        assert_eq!(tools.session().lock().history().current, 2);
+        let requests = model.requests();
+        let messages = &requests[4].chat_history;
+        let calls: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match &**message {
+                Message::Assistant(turn) => Some(turn.tool_calls()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let results: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match &**message {
+                Message::User { content } => {
+                    Some(content.iter().filter_map(|part| part.as_tool_result()))
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!((calls.len(), results.len()), (1, 1));
+        assert_eq!(calls[0].id, results[0].call);
+        assert!(!results[0].is_error);
+        assert_eq!(model.request_count(), 5);
+    }
+
+    #[tokio::test]
+    async fn interrupted_generation_keeps_text_but_never_dispatches_partial_arguments() {
+        let (_dir, tools, _) = project();
+        let model = model(vec![
+            capped(),
+            vec![
+                MockStreamEvent::text("Unfinished sentence"),
+                MockStreamEvent::ToolCallNameDelta {
+                    id: "a".into(),
+                    name: "edit".into(),
+                },
+                MockStreamEvent::ToolCallArgumentsDelta {
+                    id: "a".into(),
+                    arguments: "{\"ops\":[".into(),
+                },
+                MockStreamEvent::Error(MockError::request("connection lost")),
+            ],
+            reply("Please stop"),
+            reply("Ready."),
+        ]);
+        let mut agent = Agent::new(
+            tools.clone(),
+            Tools::toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
+        for prompt in ["First instruction", "Second instruction"] {
+            assert!(
+                agent
+                    .run(prompt, CancellationToken::new(), |_| {})
+                    .await
+                    .is_err()
+            );
+        }
+        let stop = CancellationToken::new();
+        assert!(
+            agent
+                .run("Third instruction", stop.clone(), move |event| {
+                    if matches!(event, Event::Text { .. }) {
+                        stop.cancel();
+                    }
+                })
+                .await
+                .is_err()
+        );
+        agent
+            .run("resume", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let history = format!("{:?}", model.requests()[3].chat_history);
+        for text in [
+            "First instruction",
+            "Second instruction",
+            "Third instruction",
+            "Unfinished sentence",
+            "Please stop",
+        ] {
+            assert_eq!(history.matches(text).count(), 1, "{history}");
+        }
+        assert!(!history.contains("ToolCall"), "{history}");
+        assert_eq!(tools.session().lock().history().current, 1);
+    }
+
+    #[tokio::test]
+    async fn stop_after_dispatch_settles_the_write_before_a_correction() {
+        let (_dir, tools, page) = project();
+        let model = model(vec![
+            call("write", "edit", add_block(page)),
+            reply("Corrected."),
+        ]);
+        let mut agent = Agent::new(
+            tools.clone(),
+            Tools::toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
+        let stop = CancellationToken::new();
+        let committed = Arc::new(AtomicBool::new(false));
+        let heard = committed.clone();
+        assert!(
+            agent
+                .run("Add one", stop.clone(), move |event| match event {
+                    Event::ToolStarted { .. } => stop.cancel(),
+                    Event::ToolFinished {
+                        result: Some(_),
+                        error: None,
+                        ..
+                    } => heard.store(true, Ordering::Release),
+                    _ => (),
+                })
+                .await
+                .is_err()
+        );
+        assert!(committed.load(Ordering::Acquire));
+        agent
+            .run("leave the others", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let history = format!("{:?}", model.requests()[1].chat_history);
+        assert!(
+            history.contains("ToolCall") && history.contains("ToolResult"),
+            "{history}"
+        );
+        assert_eq!(tools.session().lock().history().current, 2);
+    }
+
     #[tokio::test]
     async fn a_request_refused_as_too_long_starts_over() {
         let (_dir, tools, _) = project();
@@ -553,7 +886,10 @@ mod tests {
             model.clone().erase(),
             Context::default(),
         );
-        let answer = agent.run("Go on.", |_| {}).await.expect("an answer");
+        let answer = agent
+            .run("Go on.", CancellationToken::new(), |_| {})
+            .await
+            .expect("an answer");
         assert_eq!(answer, "Done.");
         assert_eq!(model.request_count(), 2);
     }

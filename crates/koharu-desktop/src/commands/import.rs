@@ -204,10 +204,7 @@ impl Tool for Import {
         context: &mut ToolContext,
         args: ImportArgs,
     ) -> std::result::Result<Change, Self::Error> {
-        let tools = koharu_agent::project(context)?;
-        // On a blocking thread, an import already reading finishes even when
-        // the call is dropped, and it adds its pages whole or not at all.
-        tokio::task::spawn_blocking(move || {
+        koharu_agent::Tools::write(context, move |tools| {
             if let Some(path) = args.paths.iter().find(|path| !path.is_absolute()) {
                 return Err(failed(format!("{} isn't an absolute path", path.display())));
             }
@@ -220,7 +217,6 @@ impl Tool for Import {
             session.apply(adding(start, pages)).map_err(failed)
         })
         .await
-        .map_err(failed)?
     }
 }
 

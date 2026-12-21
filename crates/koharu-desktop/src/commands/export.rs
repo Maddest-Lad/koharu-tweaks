@@ -334,15 +334,12 @@ impl Tool for Export {
         context: &mut ToolContext,
         args: ExportArgs,
     ) -> std::result::Result<Vec<String>, Self::Error> {
-        let tools = koharu_agent::project(context)?;
         let ExportArgs {
             destination,
             pages,
             format,
         } = args;
-        // On a blocking thread, an export already writing finishes even when
-        // the call is dropped.
-        tokio::task::spawn_blocking(move || {
+        koharu_agent::Tools::write(context, move |tools| {
             if !destination.is_absolute() {
                 return Err(failed("the destination isn't an absolute path"));
             }
@@ -368,7 +365,6 @@ impl Tool for Export {
             .map_err(|error| failed(format!("{error:#}")))
         })
         .await
-        .map_err(failed)?
     }
 }
 

@@ -30,6 +30,8 @@ use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::agent::Execution;
+
 /// How long `wait` waits for a run to end, so an agent following a run
 /// doesn't spend a turn on every look, as Codex waits on a long command for
 /// up to 30 seconds before it answers.
@@ -84,6 +86,28 @@ impl Tools {
     /// The context a call on this project runs with.
     pub fn tool_context(&self) -> ToolContext {
         ToolContext::default().with_scope(Arc::new(self.clone()))
+    }
+
+    /// A blocking write can outlive its caller. Report the receipt from the
+    /// worker, before returning to Rig, so a dropped stream cannot lose it.
+    pub async fn write<T: serde::Serialize + Send + 'static>(
+        context: &ToolContext,
+        write: impl FnOnce(Arc<Self>) -> Result<T, ToolExecutionError> + Send + 'static,
+    ) -> Result<T, ToolExecutionError> {
+        let tools = project(context)?;
+        let execution = context.scope::<Execution>();
+        tokio::task::spawn_blocking(move || {
+            let result = write(tools);
+            if let Some(execution) = execution {
+                match &result {
+                    Ok(value) => execution.finish(serde_json::to_value(value).ok(), None),
+                    Err(error) => execution.finish(None, Some(error.to_string())),
+                }
+            }
+            result
+        })
+        .await
+        .map_err(failed)?
     }
 
     /// The project's outline, which goes with each of the agent's requests.
@@ -258,16 +282,14 @@ impl Tool for Edit {
     }
 
     async fn call(&self, context: &mut ToolContext, args: EditArgs) -> Result<Change, Self::Error> {
-        let tools = project(context)?;
         let edit = koharu_scene::Edit {
             label: args.label,
             ops: args.ops,
         };
-        // On a blocking thread, an edit already applying finishes even when
-        // the call is dropped, and it applies whole or not at all.
-        tokio::task::spawn_blocking(move || tools.session.lock().apply(edit).map_err(failed))
-            .await
-            .map_err(failed)?
+        Tools::write(context, move |tools| {
+            tools.session.lock().apply(edit).map_err(failed)
+        })
+        .await
     }
 }
 
@@ -381,7 +403,15 @@ impl Tool for Wait {
         args: WaitArgs,
     ) -> Result<Vec<Event>, Self::Error> {
         let tools = project(context)?;
-        tools.pipeline.history(args.run, WAIT).await.map_err(failed)
+        let history = tools.pipeline.history(args.run, WAIT);
+        if let Some(execution) = context.scope::<Execution>() {
+            tokio::select! {
+                _ = execution.stop.cancelled() => Err(failed("interrupted")),
+                result = history => result.map_err(failed),
+            }
+        } else {
+            history.await.map_err(failed)
+        }
     }
 }
 

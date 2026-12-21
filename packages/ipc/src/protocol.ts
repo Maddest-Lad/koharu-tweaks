@@ -379,8 +379,14 @@ export type Error = string
 export type Event =
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
-  | { type: 'tool_started'; tool: string; arguments: Value }
-  | { type: 'tool_finished'; tool: string; error: string | null }
+  | { type: 'tool_started'; call: number; tool: string; arguments: Value }
+  | {
+      type: 'tool_finished'
+      call: number
+      tool: string
+      result: Value | null
+      error: string | null
+    }
 
 /**
  *  What the pages go out as: a folder of images or of PSDs, a CBZ of

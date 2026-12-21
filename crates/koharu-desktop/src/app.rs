@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use futures::StreamExt as _;
-use koharu_agent::{Agent, McpServer, Tools};
+use koharu_agent::{McpServer, Tools};
 use koharu_canvas::{Canvas, Effect, Facing, Side, Snapshot};
 use koharu_pipeline::{Area, Onto, Pipeline, PipelineConfig, Request, RunId, Stage, Target};
 use koharu_renderer::Renderer;
@@ -71,10 +71,9 @@ pub struct Project {
     pub page: Option<PageId>,
     /// The page facing it, while the reader shows a two-page spread.
     pub facing: Option<FacingPage>,
-    /// The conversation with the agent, on the model it was made with.
-    pub conversation: Option<(String, Arc<tokio::sync::Mutex<Agent>>)>,
-    /// The agent's run going on, numbered, which closing aborts.
-    pub run: Option<(u64, AbortOnDropHandle<()>)>,
+    pub conversation: Arc<tokio::sync::Mutex<agent::Conversation>>,
+    /// Dropping this guard requests a stop without aborting a pending write.
+    pub run: Option<(u64, tokio_util::sync::DropGuard)>,
     /// An extension's chapter loading into it, which closing stops.
     pub loading: Option<AbortOnDropHandle<()>>,
     /// Shows and tells the session's changes.
@@ -247,7 +246,7 @@ impl App {
                 session,
                 page,
                 facing: None,
-                conversation: None,
+                conversation: Default::default(),
                 run: None,
                 loading: None,
                 _relay: relay,
