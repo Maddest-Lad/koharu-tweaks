@@ -47,7 +47,7 @@ interface Conversation {
   older: boolean
   loading: boolean
   unsaved: string | null
-  submitting: boolean
+  submitting: number
 }
 
 export const useConversation = create<Conversation>()(() => ({
@@ -62,7 +62,7 @@ export const useConversation = create<Conversation>()(() => ({
   older: false,
   loading: false,
   unsaved: null,
-  submitting: false,
+  submitting: 0,
 }))
 
 function settle(parts: Part[], at: number, interrupted = false): Part[] {
@@ -220,6 +220,8 @@ export function receiveAgent(update: AgentUpdate): void {
 }
 
 export function closeConversation(): void {
+  sending = Promise.resolve()
+  unacknowledged.clear()
   generation++
   loading = null
   pending.clear()
@@ -257,6 +259,7 @@ export async function restoreConversation(select?: string | null): Promise<void>
       through,
       older,
       prompt: same ? useConversation.getState().prompt : '',
+      submitting: same ? useConversation.getState().submitting : 0,
     })
     loading.push(...late)
   } catch (error) {
@@ -285,4 +288,44 @@ export async function loadEarlier(): Promise<void> {
         }
       : state,
   )
+}
+
+// Serialize acceptance only. The desktop settles the preceding generation
+// while the next request is already visible and can itself be stopped.
+let sending = Promise.resolve()
+const unacknowledged = new Set<{ session: string; stopped: boolean }>()
+
+export function stopGeneration(session: string, run?: string) {
+  for (const request of unacknowledged) {
+    if (request.session === session) request.stopped = true
+  }
+  if (run)
+    void commands.stopAgent(session, run).catch((error) => {
+      if (useConversation.getState().session === session)
+        useConversation.setState({ unsaved: String(error) })
+    })
+}
+
+export function submitMessage(session: string, message: string, model: string) {
+  const request = { session, stopped: false }
+  unacknowledged.add(request)
+  useConversation.setState((state) => ({ submitting: state.submitting + 1, prompt: '' }))
+  sending = sending.then(async () => {
+    if (useConversation.getState().session !== session) return
+    try {
+      const run = await commands.runAgent(session, message, model)
+      if (request.stopped) await commands.stopAgent(session, run)
+    } catch (error) {
+      useConversation.setState((state) =>
+        state.session === session
+          ? { prompt: [message, state.prompt].filter(Boolean).join('\n'), unsaved: String(error) }
+          : state,
+      )
+    } finally {
+      unacknowledged.delete(request)
+      useConversation.setState((state) =>
+        state.session === session ? { submitting: Math.max(0, state.submitting - 1) } : state,
+      )
+    }
+  })
 }

@@ -1,5 +1,5 @@
 import { QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AgentPanel } from '@/components/editor/AgentPanel'
@@ -78,5 +78,72 @@ describe('Agent panel', () => {
     await act(() => restoreConversation(null))
     receiveAgent({ session: 'open', entry: sent, unsaved: null })
     expect(useConversation.getState().turns).toEqual([])
+  })
+
+  it('remembers Stop before acknowledgement and keeps a correction active past late tool receipts', async () => {
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(snapshot())
+    const first = Promise.withResolvers<string>()
+    const send = vi
+      .spyOn(commands, 'runAgent')
+      .mockReturnValueOnce(first.promise)
+      .mockResolvedValue('two')
+    const stop = vi.spyOn(commands, 'stopAgent').mockResolvedValue(null)
+    await restoreConversation()
+    show()
+    const input = screen.getByRole('textbox', { name: 'Message Koharu Agent' })
+    fireEvent.change(input, { target: { value: 'Translate the chapter' } })
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true })
+    expect(input).toHaveValue('Translate the chapter')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.change(input, { target: { value: 'Keep the names' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    first.resolve('one')
+    await waitFor(() => expect(stop).toHaveBeenCalledWith('open', 'one'))
+    await waitFor(() =>
+      expect(send).toHaveBeenLastCalledWith('open', 'Keep the names', 'new/local'),
+    )
+    const started = (call: number) =>
+      entry(call + 1, {
+        type: 'event',
+        event: { type: 'tool_started', tool: 'edit', call, arguments: { call } },
+      })
+    const finished = (seq: number, call: number) =>
+      entry(seq, {
+        type: 'event',
+        event: {
+          type: 'tool_finished',
+          tool: 'edit',
+          call,
+          result: { changed: call },
+          error: null,
+        },
+      })
+    const redirect = entry(4, { type: 'sent', prompt: 'Keep the names', model: 'new/local' }, 'two')
+    act(() => {
+      for (const item of [
+        sent,
+        started(1),
+        started(2),
+        redirect,
+        finished(5, 2),
+        finished(6, 1),
+        entry(7, { type: 'stopped' }),
+      ]) {
+        receiveAgent({ session: 'open', entry: item, unsaved: null })
+      }
+    })
+    const { turns } = useConversation.getState()
+    expect(turns[1]).toMatchObject({
+      state: 'cancelled',
+      parts: [
+        { call: 1, result: { changed: 1 } },
+        { call: 2, result: { changed: 2 } },
+      ],
+    })
+    expect(turns[3]).toMatchObject({ state: 'running', id: 'two' })
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(stop).toHaveBeenLastCalledWith('open', 'two')
   })
 })

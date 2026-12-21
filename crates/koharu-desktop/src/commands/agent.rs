@@ -41,6 +41,7 @@ pub(crate) struct Running {
     id: String,
     stop: CancellationToken,
     _guard: DropGuard,
+    task: tokio::task::JoinHandle<()>,
 }
 
 /// A read never connects to a provider. Only the first read for an open
@@ -109,9 +110,15 @@ pub async fn run_agent(
     let chat = project
         .chat
         .as_ref()
-        .filter(|chat| chat.session == session && project.run.is_none())
+        .filter(|chat| chat.session == session)
         .cloned()
-        .context("the chat changed or is still working")?;
+        .context("the chat changed")?;
+    // Stop accepting work from the old generation immediately. Its tool
+    // receipts and context must settle before even a rapid second correction.
+    let previous = project.run.take().map(|active| {
+        active.stop.cancel();
+        active.task
+    });
     let id = Uuid::now_v7().to_string();
     let sent = app.history.record(
         &chat,
@@ -127,16 +134,15 @@ pub async fn run_agent(
     app.emit(events::AGENT, sent);
     let tools = app.tools(project);
     let stop = CancellationToken::new();
-    project.run = Some(Running {
-        id: id.clone(),
-        stop: stop.clone(),
-        _guard: stop.clone().drop_guard(),
-    });
+    let cancel = stop.clone();
     let span = tracing::info_span!("agent run", sentry.op = "agent.run", id);
     let running = Arc::clone(&app);
     let run = id.clone();
-    tokio::spawn(
+    let task = tokio::spawn(
         async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
             let mut work = chat.work.lock().await;
             let result = async {
                 let connected = async {
@@ -215,6 +221,12 @@ pub async fn run_agent(
         }
         .instrument(span),
     );
+    project.run = Some(Running {
+        id: id.clone(),
+        stop: cancel.clone(),
+        _guard: cancel.drop_guard(),
+        task,
+    });
     Ok(id)
 }
 

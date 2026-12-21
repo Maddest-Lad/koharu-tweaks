@@ -18,11 +18,18 @@ import { useTranslation } from 'react-i18next'
 import { Choice } from '@/components/controls/Choice'
 import { Markdown } from '@/components/controls/Markdown'
 import { ModelPicker } from '@/components/controls/ModelPicker'
-import { loadEarlier, restoreConversation, useConversation, type Turn } from '@/lib/agent'
+import {
+  loadEarlier,
+  restoreConversation,
+  stopGeneration,
+  submitMessage,
+  useConversation,
+  type Turn,
+} from '@/lib/agent'
 import { modelName, REASONING } from '@/lib/models'
-import { send, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
+import { useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { commands, type AgentConfig } from '@koharu/ipc/protocol'
+import { type AgentConfig } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
@@ -59,7 +66,7 @@ export function AgentPanel() {
   const running = turns.findLast(
     (turn) => turn.role === 'assistant' && turn.state === 'running',
   )?.id
-  const busy = !!running || submitting
+  const busy = !!running || submitting > 0
   const models = (useModels().data ?? []).filter((model) => model.tools)
   const preferences = usePreferences().data
   const save = useSavePreferences()
@@ -279,17 +286,18 @@ export function AgentPanel() {
                 </TooltipTrigger>
                 <TooltipContent side='top'>{t('agent.newChat')}</TooltipContent>
               </Tooltip>
-              {busy ? (
+              {busy && (
                 <Button
                   type='button'
                   size='icon-sm'
                   aria-label={t('agent.cancel')}
                   className='size-7 rounded-full'
-                  onClick={cancel}
+                  onClick={() => session && stopGeneration(session, running)}
                 >
                   <Square className='size-3 fill-current' />
                 </Button>
-              ) : (
+              )}
+              {(!busy || prompt.trim()) && (
                 <Button
                   type='button'
                   size='icon-sm'
@@ -318,27 +326,11 @@ export function AgentPanel() {
     void restoreConversation(id)
   }
 
-  function cancel() {
-    if (session && running) send(commands.stopAgent, session, running)
-  }
-
-  async function submit() {
+  function submit() {
     const message = prompt.trim()
-    if (!message || busy || !model || !session || loading || unsaved) return
+    if (!message || !model || !session || loading || unsaved) return
     following.current = true
-    useConversation.setState({ submitting: true, prompt: '' })
-    try {
-      await commands.runAgent(session, message, model)
-    } catch (error) {
-      useConversation.setState((state) =>
-        state.session === session
-          ? { prompt: state.prompt || message, unsaved: String(error) }
-          : state,
-      )
-    } finally {
-      if (useConversation.getState().session === session)
-        useConversation.setState({ submitting: false })
-    }
+    submitMessage(session, message, model)
   }
 }
 
