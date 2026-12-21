@@ -48,6 +48,7 @@ const PROMPT: &str = indoc! {"
     The task holds the original selection. Continue within its scope across messages, including after interruption. Only when the user redirects the task, use get_project with scope selection or page for the latest selection_at_send, chapter for all, or range for specified pages. Never retarget just because the displayed page changed.
     Read before editing. If the editor changed text, reread it and reconsider the current wording before proposing another edit. Report missing targets.
     For chapter or range review, use get_texts first. Follow next cursors until null. Missing translations are null. Standalone text is lettering, not a translation. Use view only for visual context.
+    Skip pending blocks. Work on other targets first, then finish your reply. Koharu waits for outstanding translations and returns released text for review in this turn. Report issues. Do not poll or stop background jobs unless asked.
     In the built-in panel, use the short references returned by tools. p12 names a page, b47 a block, l9 another layer. Page numbers are positions and can change. Do not invent identifiers. Preserve artwork and existing authored content unless the user asks to change them."};
 
 /// `[agent]`: the agent's model and how much it reasons.
@@ -246,6 +247,7 @@ impl Agent {
             .preamble(PROMPT)
             .tool_server_handle(tools)
             .add_hook(Window {
+                tools: self.tools.clone(),
                 model: self.model.clone(),
                 run: Arc::clone(run),
                 execution: Arc::clone(execution),
@@ -440,6 +442,7 @@ impl AgentHook for Calls {
 /// Keeps a run inside the model's window, as rig's own agent does: before each
 /// model call, older messages are summarized if the call wouldn't fit.
 struct Window {
+    tools: Tools,
     model: DynModel<Completion>,
     run: Arc<Mutex<Run>>,
     execution: Arc<Execution>,
@@ -507,6 +510,21 @@ impl AgentHook for Window {
             return ModelTurnAction::stop(
                 "finish_reason=Length: the model reached its output limit",
             );
+        }
+        if !event
+            .content
+            .iter()
+            .any(|part| part.as_tool_call().is_some())
+        {
+            match self.tools.revisit(&self.execution.stop).await {
+                Ok(Some(rows)) => {
+                    return ModelTurnAction::retry_with_feedback(format!(
+                        "Revisit these deferred blocks using current project data. Report missing or failed translations. Do not rerun a job.\n{rows}"
+                    ));
+                }
+                Err(e) => return ModelTurnAction::stop(e.to_string()),
+                Ok(None) => (),
+            }
         }
         ModelTurnAction::Continue
     }
@@ -598,6 +616,77 @@ mod tests {
         let mut usage = Usage::default();
         usage.input_tokens = Some(tokens);
         usage
+    }
+
+    #[tokio::test]
+    async fn panel_deferred_restarts_from_live_text_once_and_reports_missing_work() {
+        use koharu_pipeline::{Pipeline, PipelineConfig, Request, Stage, Target};
+        let (_dir, session) = crate::panel::texts::chapter();
+        let scene = session.project();
+        let page = scene.pages().nth(11).unwrap().id;
+        let ids = scene.story(page).unwrap();
+        let session = Arc::new(parking_lot::Mutex::new(session));
+        let pipeline = Pipeline::new(PipelineConfig::default());
+        let run = pipeline
+            .run(
+                session.clone(),
+                Request {
+                    target: Target::Blocks(vec![ids[0], ids[2]]),
+                    stages: [Stage::Translate].into(),
+                    config: None,
+                },
+            )
+            .unwrap();
+        let mut task = crate::Task::default();
+        task.begin(&scene, crate::Selection::default()).unwrap();
+        let mut result = serde_json::to_value(scene.page(page).unwrap()).unwrap();
+        task.answer(
+            &scene,
+            &koharu_scene::Query::GetPage { page },
+            &mut result,
+            &pipeline.translations(&session),
+        )
+        .unwrap();
+        let saved = serde_json::to_vec(&task).unwrap();
+        pipeline.stop();
+        pipeline
+            .history(run, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        session
+            .lock()
+            .apply(
+                serde_json::from_value(
+                    json!({"label":"manual","ops":[{"op":"remove_layer","layer":ids[0]}]}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let tools =
+            Tools::new(session, pipeline, koharu_renderer::Renderer::new()).for_chat(Arc::new(
+                parking_lot::Mutex::new(serde_json::from_slice(&saved).unwrap()),
+            ));
+        let model = model(vec![
+            reply("Other pages are finished."),
+            reply("Two issues remain."),
+        ]);
+        let mut agent = Agent::new(
+            tools,
+            Tools::panel_toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
+        let answer = agent
+            .run("continue", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(answer, "Two issues remain.");
+        assert_eq!(model.request_count(), 2);
+        let request = format!("{:?}", model.requests()[1]);
+        assert!(
+            request.contains("removed") && request.contains("empty translation"),
+            "{request}"
+        );
     }
 
     #[tokio::test]

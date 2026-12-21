@@ -5,11 +5,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 
-use koharu_scene::PageId;
+use koharu_scene::{LayerId, PageId, Session};
 use parking_lot::Mutex;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,31 @@ pub(crate) struct Events {
     runs: Arc<Mutex<HashMap<RunId, Record>>>,
 }
 
+type Targets = BTreeMap<PageId, Option<Arc<[LayerId]>>>;
+
+/// One snapshot, taken once for all the blocks in a read or an atomic edit.
+#[derive(Default)]
+pub struct Translations(BTreeMap<RunId, Targets>);
+
+impl Translations {
+    pub fn covering(&self, page: PageId, block: LayerId) -> impl Iterator<Item = RunId> + '_ {
+        self.0.iter().filter_map(move |(run, pages)| {
+            let blocks = pages.get(&page)?;
+            blocks
+                .as_ref()
+                .is_none_or(|ids| ids.contains(&block))
+                .then_some(*run)
+        })
+    }
+
+    pub fn on_page(&self, page: PageId) -> bool {
+        self.0.values().any(|pages| pages.contains_key(&page))
+    }
+}
+
 struct Record {
+    session: Weak<Mutex<Session>>,
+    targets: Targets,
     events: Vec<Event>,
     /// Whether the run ended, which a waiting history watches.
     ended: watch::Sender<bool>,
@@ -109,6 +133,59 @@ impl Events {
 
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<Event> {
         self.sender.subscribe()
+    }
+
+    pub(crate) fn track(
+        &self,
+        run: RunId,
+        session: &Arc<Mutex<Session>>,
+        pages: &[(PageId, Option<Arc<[LayerId]>>)],
+    ) {
+        let mut runs = self.runs.lock();
+        let record = runs.entry(run).or_insert_with(Record::new);
+        record.session = Arc::downgrade(session);
+        record.targets.extend(pages.iter().cloned());
+    }
+
+    pub(crate) fn translations(&self, session: &Arc<Mutex<Session>>) -> Translations {
+        let weak = Arc::downgrade(session);
+        Translations(
+            self.runs
+                .lock()
+                .iter()
+                .filter(|(_, record)| !record.targets.is_empty() && record.session.ptr_eq(&weak))
+                .map(|(&run, record)| (run, record.targets.clone()))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn translation_problem(&self, run: RunId, page: PageId) -> Option<String> {
+        let runs = self.runs.lock();
+        for event in &runs.get(&run)?.events {
+            match event {
+                Event::Failed {
+                    page: id,
+                    stage: Stage::Translate,
+                    reason,
+                    ..
+                } if *id == page => return Some(reason.clone()),
+                Event::Finished {
+                    page: id,
+                    stage: Stage::Translate,
+                    ..
+                } if *id == page => return None,
+                Event::Ended {
+                    outcome: Outcome::Failed { reason, .. },
+                    ..
+                } => return Some(reason.clone()),
+                Event::Ended {
+                    outcome: Outcome::Stopped,
+                    ..
+                } => return Some("stopped".into()),
+                _ => (),
+            }
+        }
+        None
     }
 
     pub(crate) fn send(&self, event: Event) {
@@ -174,6 +251,22 @@ impl Events {
                     }
                 }
             }
+            match &event {
+                Event::Finished {
+                    page,
+                    stage: Stage::Translate,
+                    ..
+                }
+                | Event::Failed {
+                    page,
+                    stage: Stage::Translate,
+                    ..
+                } => {
+                    record.targets.remove(page);
+                }
+                Event::Ended { .. } => record.targets.clear(),
+                _ => (),
+            }
             record.events.push(event.clone());
         }
         // No one listening isn't a failure.
@@ -203,6 +296,8 @@ impl Events {
 impl Record {
     fn new() -> Self {
         Self {
+            session: Weak::new(),
+            targets: Targets::new(),
             events: Vec::new(),
             ended: watch::channel(false).0,
             span: None,

@@ -43,7 +43,7 @@ pub(super) struct Job {
 /// limited to.
 pub(crate) struct Plan {
     mode: Mode,
-    pages: Vec<(PageId, Option<Arc<[LayerId]>>)>,
+    pub(crate) pages: Vec<(PageId, Option<Arc<[LayerId]>>)>,
     area: Option<Arc<AreaWork>>,
 }
 

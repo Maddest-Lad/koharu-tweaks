@@ -6,12 +6,12 @@ use std::{
     time::Duration,
 };
 
-use koharu_scene::{ProjectId, Session};
+use koharu_scene::{PageId, ProjectId, Session};
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Error, Event, PipelineConfig, Request, Result, RunId,
+    Error, Event, PipelineConfig, Request, Result, RunId, Stage, Translations,
     event::Events,
     scheduler::{Command, Plan, Run, Scheduler},
 };
@@ -64,17 +64,40 @@ impl Pipeline {
         let config = request
             .config
             .unwrap_or_else(|| self.0.config.read().clone());
-        let project = session.lock().project();
+        // Publish coverage under the scene lock. An editor's guarded write
+        // can run before the plan or see all its targets, never in between.
+        let held = session.lock();
+        let project = held.project();
         let plan = Plan::new(&project, &request.target, &request.stages)?;
         let id = RunId(self.0.next.fetch_add(1, Ordering::Relaxed));
+        if request.stages.contains(&Stage::Translate) {
+            self.0.events.track(id, &session, &plan.pages);
+        }
         // Told before the scheduler can tell anything of the run.
         self.0.events.send(Event::Queued {
             run: id,
             steps: plan.pages() * request.stages.len(),
         });
-        let run = Run::new(id, session, project.id(), config, plan, &request.stages);
+        let run = Run::new(
+            id,
+            Arc::clone(&session),
+            project.id(),
+            config,
+            plan,
+            &request.stages,
+        );
         self.send(Command::Run(run));
+        drop(held);
         Ok(id)
+    }
+
+    /// Exact queued and active translation coverage for this open session.
+    pub fn translations(&self, session: &Arc<Mutex<Session>>) -> Translations {
+        self.0.events.translations(session)
+    }
+
+    pub fn translation_problem(&self, run: RunId, page: PageId) -> Option<String> {
+        self.0.events.translation_problem(run, page)
     }
 
     /// What `run` told so far, its events in order, once it ended or `wait`
@@ -167,6 +190,80 @@ mod tests {
                 .expect("a history");
             assert_eq!(history.last(), Some(&ended));
         }
+    }
+
+    #[tokio::test]
+    async fn translation_coverage_matches_the_queue_and_per_page_outcome() {
+        let (_dir, session) = project().unwrap();
+        let (_copy, other) = project().unwrap();
+        let page = session.lock().project().pages().next().unwrap().id;
+        let block = koharu_scene::LayerId(page.0);
+        let sibling = koharu_scene::LayerId(other.lock().project().id().0);
+        let pipeline = Pipeline::new(PipelineConfig::default());
+        let first = pipeline
+            .run(
+                session.clone(),
+                Request {
+                    target: Target::Project,
+                    stages: BTreeSet::from([Stage::Translate]),
+                    config: None,
+                },
+            )
+            .unwrap();
+        // No await yet. The scheduler has not taken this translation.
+        let events = &pipeline.0.events;
+        let second = RunId(99);
+        events.track(second, &session, &[(page, Some(Arc::from([block])))]);
+        let pending = pipeline.translations(&session);
+        assert_eq!(
+            pending.covering(page, block).collect::<Vec<_>>(),
+            [first, second]
+        );
+        assert_eq!(pending.covering(page, sibling).collect::<Vec<_>>(), [first]);
+        assert!(!pipeline.translations(&other).on_page(page));
+        events.send(Event::Failed {
+            run: second,
+            page,
+            stage: Stage::Translate,
+            reason: "no output".into(),
+        });
+        events.send(Event::Ended {
+            run: second,
+            outcome: Outcome::Done,
+        });
+        assert_eq!(
+            pipeline.translation_problem(second, page).as_deref(),
+            Some("no output")
+        );
+        assert_eq!(
+            pipeline
+                .translations(&session)
+                .covering(page, block)
+                .count(),
+            1
+        );
+        let third = RunId(100);
+        events.track(third, &session, &[(page, None)]);
+        events.send(Event::Finished {
+            run: third,
+            page,
+            stage: Stage::Translate,
+        });
+        events.send(Event::Ended {
+            run: third,
+            outcome: Outcome::Stopped,
+        });
+        assert!(pipeline.translation_problem(third, page).is_none());
+        pipeline.stop();
+        pipeline
+            .history(first, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!pipeline.translations(&session).on_page(page));
+        assert_eq!(
+            pipeline.translation_problem(first, page).as_deref(),
+            Some("stopped")
+        );
     }
 
     #[tokio::test]

@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context as _, Result, ensure};
+use koharu_pipeline::Translations;
 use koharu_scene::{Answer, PageId, PlainText, Project, Query, Revision, Session};
 use rig_core::{
     completion::ToolAnnotations,
@@ -16,7 +17,7 @@ use super::Task;
 use crate::{failed, project};
 
 /// Limit UTF-8 bytes, including framing. Never split a line of dialogue.
-const BUDGET: usize = 24 * 1024;
+pub(super) const BUDGET: usize = 24 * 1024;
 
 pub(crate) struct GetTexts;
 
@@ -54,7 +55,8 @@ impl Tool for GetTexts {
         tokio::task::spawn_blocking(move || {
             let task = tools.task.as_ref().context("no active chat")?;
             let session = tools.session().lock();
-            task.lock().texts(&session, read, BUDGET)
+            let translations = tools.pipeline.translations(tools.session());
+            task.lock().texts(&session, &translations, read, BUDGET)
         })
         .await
         .map_err(failed)?
@@ -79,7 +81,28 @@ pub(super) struct Cursor {
 }
 
 impl Task {
-    fn texts(&mut self, session: &Session, read: Read, budget: usize) -> Result<Value> {
+    pub(super) fn row(id: &str, row: &PlainText) -> Value {
+        let mut entry = if let Some(source) = &row.source {
+            json!({"id":id,"source":source,"translation":row.lettering})
+        } else {
+            json!({"id":id,"source":null,"text":row.lettering})
+        };
+        if row.sfx {
+            entry["sfx"] = true.into();
+        }
+        if row.locked {
+            entry["locked"] = true.into();
+        }
+        entry
+    }
+
+    fn texts(
+        &mut self,
+        session: &Session,
+        translations: &Translations,
+        read: Read,
+        budget: usize,
+    ) -> Result<Value> {
         let scene = session.project();
         self.observe(&scene)?;
         let mut cursor = match read {
@@ -152,16 +175,11 @@ impl Task {
             let mut blocks = Vec::new();
             for row in &page.rows[cursor.row..] {
                 let id = self.layer(row.layer)?;
-                let mut entry = if let Some(source) = &row.source {
-                    json!({"id":id,"source":source,"translation":row.lettering})
-                } else {
-                    json!({"id":id,"source":null,"text":row.lettering})
-                };
-                if row.sfx {
-                    entry["sfx"] = true.into();
-                }
-                if row.locked {
-                    entry["locked"] = true.into();
+                let mut entry = Self::row(&id, row);
+                let pending = row.source.is_some()
+                    && translations.covering(page.id, row.layer).next().is_some();
+                if pending {
+                    entry["pending"] = true.into();
                 }
                 let bytes = serde_json::to_vec(&entry)?.len() + usize::from(!blocks.is_empty());
                 if used + bytes > budget {
@@ -172,9 +190,13 @@ impl Task {
                     break;
                 }
                 used += bytes;
-                self.guard
-                    .seen
-                    .insert(row.layer, Self::stamp(&cursor.scene, row.layer)?);
+                if pending {
+                    self.defer(&cursor.scene, page.id, row.layer, translations);
+                } else {
+                    self.guard
+                        .seen
+                        .insert(row.layer, Self::stamp(&cursor.scene, row.layer)?);
+                }
                 blocks.push(entry);
             }
             if blocks.is_empty() && !page.rows.is_empty() {
@@ -246,7 +268,9 @@ mod tests {
     fn chapter_pairs_match_story_in_one_read_and_across_cursors() {
         let (_dir, session) = chapter();
         let mut task = Task::default();
-        let all = task.texts(&session, Read::All {}, BUDGET).unwrap();
+        let all = task
+            .texts(&session, &Translations::default(), Read::All {}, BUDGET)
+            .unwrap();
         let pages = all["pages"].as_array().unwrap();
         assert_eq!(pages.len(), 60);
         assert!(all["next"].is_null());
@@ -271,7 +295,12 @@ mod tests {
             assert_eq!(actual["id"], task.layer(row.layer).unwrap());
         }
         let range = task
-            .texts(&session, Read::Range { start: 12, end: 13 }, BUDGET)
+            .texts(
+                &session,
+                &Translations::default(),
+                Read::Range { start: 12, end: 13 },
+                BUDGET,
+            )
             .unwrap();
         let twelve = &range["pages"][0];
         assert_eq!(twelve["hidden"], 1);
@@ -284,7 +313,9 @@ mod tests {
         let mut pieces = Vec::new();
         let mut read = Read::All {};
         loop {
-            let part = task.texts(&session, read, 205).unwrap();
+            let part = task
+                .texts(&session, &Translations::default(), read, 205)
+                .unwrap();
             assert!(part.to_string().len() <= 205);
             for page in part["pages"].as_array().unwrap() {
                 pieces.extend(page["blocks"].as_array().unwrap().iter().cloned());
@@ -300,6 +331,7 @@ mod tests {
         assert!(
             task.texts(
                 &session,
+                &Translations::default(),
                 Read::Next {
                     cursor: "c1".into()
                 },
@@ -323,19 +355,33 @@ mod tests {
         }
         for (start, end) in [(0, 10), (2, 1), (1, 61)] {
             assert!(
-                task.texts(&session, Read::Range { start, end }, BUDGET)
-                    .is_err()
+                task.texts(
+                    &session,
+                    &Translations::default(),
+                    Read::Range { start, end },
+                    BUDGET
+                )
+                .is_err()
             );
         }
-        let error = task.texts(&session, Read::All {}, 90).unwrap_err();
+        let error = task
+            .texts(&session, &Translations::default(), Read::All {}, 90)
+            .unwrap_err();
         assert!(error.to_string().contains("b1"));
-        let first = task.texts(&session, Read::All {}, 164).unwrap();
+        let first = task
+            .texts(&session, &Translations::default(), Read::All {}, 164)
+            .unwrap();
         let next = first["next"].as_str().unwrap().to_owned();
         let page = session.project().pages().nth(1).unwrap().id;
         let layer = session.project().story(page).unwrap()[0];
         session.apply(serde_json::from_value(json!({"label":"manual", "ops":[{"op":"set_text","layer":layer,"text":"Manual"}]})).unwrap()).unwrap();
         let rest = task
-            .texts(&session, Read::Next { cursor: next }, BUDGET)
+            .texts(
+                &session,
+                &Translations::default(),
+                Read::Next { cursor: next },
+                BUDGET,
+            )
             .unwrap();
         assert_eq!(rest["stale"], true);
         assert_eq!(rest["pages"][0]["blocks"][0]["translation"], "Line 2");

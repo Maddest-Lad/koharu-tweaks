@@ -13,7 +13,7 @@ mod stages;
 
 pub use config::PipelineConfig;
 pub use error::{Error, Result};
-pub use event::{Event, Outcome, RunId};
+pub use event::{Event, Outcome, RunId, Translations};
 pub use pipeline::Pipeline;
 pub use request::{Area, Onto, Request, Stage, Target};
 pub use stages::{

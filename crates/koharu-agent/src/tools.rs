@@ -45,7 +45,7 @@ const SIGHT: u32 = 1280;
 #[derive(Clone)]
 pub struct Tools {
     session: Arc<Mutex<Session>>,
-    pipeline: Pipeline,
+    pub(crate) pipeline: Pipeline,
     renderer: Renderer,
     pub(crate) task: Option<Arc<Mutex<Task>>>,
 }
@@ -138,16 +138,22 @@ impl Tools {
     }
 
     fn read(&self, query: Query, cut: fn(&mut Value)) -> anyhow::Result<Value> {
-        let (scene, answer) = {
+        let (scene, answer, translations) = {
             let session = self.session.lock();
-            (session.project(), session.query(query.clone())?)
+            (
+                session.project(),
+                session.query(query.clone())?,
+                self.task
+                    .as_ref()
+                    .map(|_| self.pipeline.translations(&self.session)),
+            )
         };
         let mut answer = serde_json::to_value(answer)?;
         cut(&mut answer);
-        if let Some(task) = &self.task {
+        if let (Some(task), Some(translations)) = (&self.task, translations) {
             let mut task = task.lock();
             task.observe(&scene)?;
-            task.answer(&scene, &query, &mut answer)?;
+            task.answer(&scene, &query, &mut answer, &translations)?;
         }
         Ok(answer)
     }
@@ -159,7 +165,12 @@ impl Tools {
     ) -> Result<Value, ToolExecutionError> {
         if let Some(task) = &self.task {
             let mut task = task.lock();
-            task.check(&session.project(), &edit).map_err(failed)?;
+            task.check(
+                &session.project(),
+                &edit,
+                &self.pipeline.translations(&self.session),
+            )
+            .map_err(failed)?;
             let change = session.apply(edit).map_err(failed)?;
             let scene = session.project();
             task.observe(&scene).map_err(failed)?;
@@ -1029,6 +1040,71 @@ mod tests {
             .await
             .unwrap();
         Panel(Edit).call(&mut ctx, other_edit).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn panel_deferred_wait_stops_without_stopping_the_background_job() {
+        let (_dir, session) = crate::panel::texts::chapter();
+        let scene = session.project();
+        let page = scene.pages().nth(11).unwrap().id;
+        let ids = scene.story(page).unwrap();
+        let tools = Tools::new(
+            Arc::new(Mutex::new(session)),
+            Pipeline::new(PipelineConfig::default()),
+            Renderer::new(),
+        )
+        .for_chat(Arc::default());
+        let run = tools
+            .pipeline
+            .run(
+                tools.session.clone(),
+                Request {
+                    target: Target::Blocks(vec![ids[0], ids[1]]),
+                    stages: BTreeSet::from([Stage::Translate]),
+                    config: None,
+                },
+            )
+            .unwrap();
+        let output = tools.read(Query::GetPage { page }, sparse).unwrap();
+        let rows = output["layers"].as_array().unwrap();
+        assert_eq!(rows.iter().filter(|row| row["pending"] == true).count(), 2);
+        let change = |id: LayerId| {
+            tools.apply(
+                &mut tools.session.lock(),
+                serde_json::from_value(
+                    json!({"label":"polish","ops":[{"op":"set_text","layer":id,"text":"edited"}]}),
+                )
+                .unwrap(),
+            )
+        };
+        assert!(change(ids[0]).unwrap_err().to_string().contains("pending"));
+        change(ids[2]).unwrap();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let wait = tools.revisit(&stop);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        stop.cancel();
+        assert!(wait.await.is_err());
+        assert!(tools.pipeline.translations(&tools.session).on_page(page));
+        // The editor, independently, ends the job. No queued model is needed.
+        tools.pipeline.stop();
+        tools
+            .pipeline
+            .history(run, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let again = tokio_util::sync::CancellationToken::new();
+        let released = tools.revisit(&again).await.unwrap().unwrap();
+        assert_eq!(released.as_array().unwrap().len(), 2);
+        assert!(
+            released
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["issue"] == "stopped")
+        );
+        assert!(tools.revisit(&again).await.unwrap().is_none());
+        change(ids[0]).unwrap();
     }
 
     #[tokio::test]

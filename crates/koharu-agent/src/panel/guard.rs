@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, ensure};
+use koharu_pipeline::Translations;
 use koharu_scene::{Edit, Hash, Layer, LayerId, Op, PageId, Project, Query, Ref};
 use rig_core::{
     completion::ToolAnnotations,
@@ -176,6 +177,7 @@ impl Task {
             }
         }
         self.guard.anchor = Some(selection.clone());
+        self.deferred.retain(|id, _| scope.contains(scene, *id));
         self.guard.scope = scope;
         Ok(())
     }
@@ -280,7 +282,12 @@ impl Task {
 
     /// Called under the same session lock as apply. A failed check rejects
     /// the entire batch, including unrelated operations earlier in it.
-    pub(crate) fn check(&self, scene: &Project, edit: &Edit) -> Result<()> {
+    pub(crate) fn check(
+        &mut self,
+        scene: &Project,
+        edit: &Edit,
+        translations: &Translations,
+    ) -> Result<()> {
         ensure!(self.project == Some(scene.id()), "wrong project");
         let scope = &self.guard.scope;
         let mut targets = BTreeSet::new();
@@ -326,6 +333,13 @@ impl Task {
                             "out_of_scope {}",
                             self.page(id)?
                         );
+                        if matches!(op, Op::RemovePage { .. }) {
+                            ensure!(
+                                !translations.on_page(id),
+                                "pending translation on {}",
+                                self.page(id)?
+                            );
+                        }
                         if !matches!(op, Op::MovePage { .. }) {
                             let stamp = Hash::of(&serde_json::to_vec(scene.page(id)?)?);
                             ensure!(
@@ -344,12 +358,36 @@ impl Task {
             }
         }
         let mut stale = Vec::new();
+        let mut covered = BTreeSet::new();
         for id in targets {
             let name = self.layer(id)?;
             ensure!(scope.contains(scene, id), "out_of_scope or removed {name}");
+            let page = scene.parent(id)?.0.id;
+            if translations.on_page(page) {
+                let mut tree = vec![scene.layer(id)?];
+                while let Some(layer) = tree.pop() {
+                    if self.blocks.contains(&layer.id)
+                        && translations.covering(page, layer.id).next().is_some()
+                    {
+                        covered.insert((page, layer.id));
+                    }
+                    tree.extend(&layer.children);
+                }
+            }
             if self.guard.seen.get(&id) != Some(&Self::stamp(scene, id)?) {
                 stale.push(name);
             }
+        }
+        if !covered.is_empty() {
+            let mut names = Vec::new();
+            for (page, id) in covered {
+                self.defer(scene, page, id, translations);
+                names.push(self.layer(id)?);
+            }
+            anyhow::bail!(
+                "pending translation on {}. Skip these blocks until released. No edits were applied.",
+                names.join(", ")
+            );
         }
         ensure!(
             stale.is_empty(),

@@ -1,6 +1,7 @@
 //! The built-in Agent's vocabulary. The scene, project files and the MCP
 //! registration always work in persistent IDs. Only typed fields cross here.
 
+mod deferred;
 pub(crate) mod guard;
 pub(crate) mod texts;
 
@@ -8,6 +9,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use indexmap::IndexSet;
+use koharu_pipeline::Translations;
 use koharu_scene::{Change, Content, Created, LayerId, PageId, Project, ProjectId, Query};
 use rig_core::{
     completion::ToolAnnotations,
@@ -24,6 +26,8 @@ use crate::{failed, project};
 pub struct Task {
     project: Option<ProjectId>,
     guard: guard::Guard,
+    deferred: BTreeMap<LayerId, deferred::Deferred>,
+    problems: BTreeMap<LayerId, String>,
     pages: IndexSet<PageId>,
     blocks: IndexSet<LayerId>,
     layers: IndexSet<LayerId>,
@@ -183,18 +187,26 @@ impl Task {
         Ok(())
     }
 
-    fn tree(&self, value: &mut Value) -> Result<()> {
-        value["id"] = self
-            .layer(serde_json::from_value(value["id"].take())?)?
-            .into();
+    fn tree(
+        &mut self,
+        scene: &Project,
+        value: &mut Value,
+        translations: &Translations,
+    ) -> Result<()> {
+        let id = serde_json::from_value(value["id"].take())?;
+        value["id"] = self.layer(id)?.into();
+        if self.blocks.contains(&id) && self.defer(scene, scene.parent(id)?.0.id, id, translations)
+        {
+            value["pending"] = true.into();
+        }
         for field in ["mask", "cleanup"] {
             if let Some(part) = value.get_mut(field).filter(|part| part.get("id").is_some()) {
-                self.tree(part)?;
+                self.tree(scene, part, translations)?;
             }
         }
         if let Some(children) = value.get_mut("children").and_then(Value::as_array_mut) {
             for child in children {
-                self.tree(child)?;
+                self.tree(scene, child, translations)?;
             }
         }
         Ok(())
@@ -205,6 +217,7 @@ impl Task {
         scene: &Project,
         query: &Query,
         value: &mut Value,
+        translations: &Translations,
     ) -> Result<()> {
         self.remember(scene, query)?;
         match query {
@@ -229,10 +242,10 @@ impl Task {
             Query::GetPage { page } => {
                 value["id"] = self.page(*page)?.into();
                 for layer in value["layers"].as_array_mut().context("expected layers")? {
-                    self.tree(layer)?;
+                    self.tree(scene, layer, translations)?;
                 }
             }
-            Query::GetLayer { .. } => self.tree(value)?,
+            Query::GetLayer { .. } => self.tree(scene, value, translations)?,
             _ => bail!("unsupported panel query"),
         }
         Ok(())
