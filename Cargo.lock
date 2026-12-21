@@ -5699,6 +5699,7 @@ dependencies = [
  "fs-err",
  "futures",
  "image",
+ "indexmap 2.14.2",
  "indoc",
  "koharu-config",
  "koharu-llm",

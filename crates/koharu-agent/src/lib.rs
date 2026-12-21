@@ -6,8 +6,10 @@
 
 mod agent;
 mod mcp;
+mod panel;
 mod tools;
 
 pub use agent::{Agent, AgentConfig, Event};
 pub use mcp::McpServer;
+pub use panel::{Panel, Task};
 pub use tools::{Tools, failed, project, schema};

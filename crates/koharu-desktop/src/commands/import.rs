@@ -33,7 +33,7 @@ use hayro::{
 };
 use image::{ExtendedColorType, ImageEncoder as _, ImageFormat, codecs::png::PngEncoder};
 use koharu_agent::{failed, schema};
-use koharu_scene::{Change, Edit, Hash, Op, PageId};
+use koharu_scene::{Edit, Hash, Op, PageId};
 use rars::ArchiveReader;
 use rayon::prelude::*;
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
@@ -184,7 +184,7 @@ pub(crate) struct Import;
 impl Tool for Import {
     const NAME: &'static str = "import";
     type Args = ImportArgs;
-    type Output = Change;
+    type Output = Value;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
@@ -203,7 +203,7 @@ impl Tool for Import {
         &self,
         context: &mut ToolContext,
         args: ImportArgs,
-    ) -> std::result::Result<Change, Self::Error> {
+    ) -> std::result::Result<Value, Self::Error> {
         koharu_agent::Tools::write(context, move |tools| {
             if let Some(path) = args.paths.iter().find(|path| !path.is_absolute()) {
                 return Err(failed(format!("{} isn't an absolute path", path.display())));
@@ -214,7 +214,7 @@ impl Tool for Import {
             }
             let mut session = tools.session().lock();
             let start = session.project().pages().count();
-            session.apply(adding(start, pages)).map_err(failed)
+            tools.apply(&mut session, adding(start, pages))
         })
         .await
     }

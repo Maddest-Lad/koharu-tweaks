@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-use koharu_agent::{Agent, AgentConfig, Tools};
+use koharu_agent::{Agent, AgentConfig, Panel, Tools};
 use koharu_llm::{Context, Size};
 use koharu_scene::Uuid;
 use rig_agent::tool::ToolSet;
@@ -24,7 +24,7 @@ use crate::{
     history::{AgentEvent, Key, Open, Transcript},
 };
 
-pub(crate) fn toolset() -> ToolSet {
+pub(crate) fn mcp_toolset() -> ToolSet {
     let mut toolset = Tools::toolset();
     toolset.add_tool(Import);
     toolset.add_tool(Export);
@@ -132,7 +132,7 @@ pub async fn run_agent(
     let through = sent.entry.seq;
     let saved = sent.unsaved.is_none();
     app.emit(events::AGENT, sent);
-    let tools = app.tools(project);
+    let tools = app.tools(project).for_chat(chat.task.clone());
     let stop = CancellationToken::new();
     let cancel = stop.clone();
     let span = tracing::info_span!("agent run", sentry.op = "agent.run", id);
@@ -179,7 +179,10 @@ pub async fn run_agent(
                         return Err(error);
                     }
                 };
-                let mut agent = Agent::new(tools, toolset(), connected, work.context.clone());
+                let mut tools_for_chat = Tools::panel_toolset();
+                tools_for_chat.add_tool(Panel(Import));
+                tools_for_chat.add_tool(Panel(Export));
+                let mut agent = Agent::new(tools, tools_for_chat, connected, work.context.clone());
                 agent.set_config(config);
                 let owner = running.clone();
                 let target = chat.clone();

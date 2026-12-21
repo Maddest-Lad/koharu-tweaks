@@ -153,7 +153,7 @@ impl App {
         tauri::async_runtime::spawn(async move {
             // The `serve` example's port, fixed so a client's configuration
             // stays valid from one launch to the next.
-            match McpServer::start(7878, agent::toolset()).await {
+            match McpServer::start(7878, agent::mcp_toolset()).await {
                 Ok(server) => {
                     let server = app.mcp.get_or_init(|| server);
                     let project = app.project.lock();

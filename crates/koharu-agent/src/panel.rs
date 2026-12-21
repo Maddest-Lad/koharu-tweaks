@@ -1,0 +1,373 @@
+//! The built-in Agent's vocabulary. The scene, project files and the MCP
+//! registration always work in persistent IDs. Only typed fields cross here.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context as _, Result, bail, ensure};
+use indexmap::IndexSet;
+use koharu_scene::{Change, Content, Created, LayerId, PageId, Project, ProjectId, Query};
+use rig_core::{
+    completion::ToolAnnotations,
+    tool::{Tool, ToolContext, ToolExecutionError},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{failed, project};
+
+/// Insertion positions are permanent. Even an object deleted and later
+/// restored by undo retains its reference in old instructions.
+#[derive(Clone, Default, Deserialize, Serialize)]
+pub struct Task {
+    project: Option<ProjectId>,
+    pages: IndexSet<PageId>,
+    blocks: IndexSet<LayerId>,
+    layers: IndexSet<LayerId>,
+    parts: BTreeMap<LayerId, LayerId>,
+}
+
+impl Task {
+    pub(crate) fn observe(&mut self, scene: &Project) -> Result<()> {
+        ensure!(
+            *self.project.get_or_insert(scene.id()) == scene.id(),
+            "wrong project"
+        );
+        for page in scene.pages() {
+            self.pages.insert(page.id);
+            for layer in scene.layers_of(page.id)? {
+                if let Content::Block(block) = &layer.content {
+                    self.blocks.insert(layer.id);
+                    for part in [block.mask.id, block.cleanup.id] {
+                        self.layers.insert(part);
+                        self.parts.insert(part, layer.id);
+                    }
+                } else {
+                    self.layers.insert(layer.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn page(&self, page: PageId) -> Result<String> {
+        Ok(format!(
+            "p{}",
+            self.pages.get_index_of(&page).context("unknown page")? + 1
+        ))
+    }
+
+    fn layer(&self, layer: LayerId) -> Result<String> {
+        if let Some(index) = self.blocks.get_index_of(&layer) {
+            return Ok(format!("b{}", index + 1));
+        }
+        Ok(format!(
+            "l{}",
+            self.layers.get_index_of(&layer).context("unknown layer")? + 1
+        ))
+    }
+
+    fn resolve(&self, scene: &Project, value: &mut Value, field: &str, edit: bool) -> Result<()> {
+        let name = value.as_str().context("expected a short reference")?;
+        if edit && name.starts_with('$') {
+            koharu_scene::Ref::try_from(name.to_owned()).map_err(anyhow::Error::msg)?;
+            return Ok(());
+        }
+        ensure!(field != "id", "a new object takes a $label");
+        let Some((kind, digits)) = name.split_at_checked(1) else {
+            bail!("invalid reference")
+        };
+        ensure!(
+            !digits.starts_with('0')
+                && !digits.is_empty()
+                && digits.bytes().all(|c| c.is_ascii_digit()),
+            "invalid reference {name}"
+        );
+        let index = digits.parse::<usize>()? - 1;
+        let id = match (field, kind) {
+            ("page", "p") => {
+                let id = self
+                    .pages
+                    .get_index(index)
+                    .with_context(|| format!("unknown page {name}"))?;
+                ensure!(scene.page(*id).is_ok(), "page {name} is gone");
+                id.to_string()
+            }
+            ("layer" | "parent" | "block", "b" | "l") => {
+                ensure!(
+                    field != "block" || kind == "b",
+                    "expected a block, got {name}"
+                );
+                let ids = if kind == "b" {
+                    &self.blocks
+                } else {
+                    &self.layers
+                };
+                let id = ids
+                    .get_index(index)
+                    .with_context(|| format!("unknown layer {name}"))?;
+                if let Some(block) = self.parts.get(id) {
+                    ensure!(
+                        matches!(scene.layer(*block).map(|l| &l.content), Ok(Content::Block(b)) if b.mask.id == *id || b.cleanup.id == *id),
+                        "part {name} is gone"
+                    );
+                } else {
+                    let layer = scene
+                        .layer(*id)
+                        .map_err(|_| anyhow::anyhow!("layer {name} is gone"))?;
+                    ensure!(
+                        matches!(layer.content, Content::Block(_)) == (kind == "b"),
+                        "wrong kind for {name}"
+                    );
+                }
+                id.to_string()
+            }
+            _ => bail!("expected a {field} reference, got {name}"),
+        };
+        *value = Value::String(id);
+        Ok(())
+    }
+
+    /// The untyped contents of layer definitions, patches, spans, filenames
+    /// and dialogue are authored data. Never walk those looking for IDs.
+    fn arguments(&self, scene: &Project, tool: &str, args: &mut Value) -> Result<()> {
+        ensure!(self.project == Some(scene.id()), "wrong project");
+        match tool {
+            "get_page" | "view" => self.resolve(scene, &mut args["page"], "page", false)?,
+            "get_layer" => self.resolve(scene, &mut args["layer"], "layer", false)?,
+            "edit" => {
+                for op in args["ops"]
+                    .as_array_mut()
+                    .context("expected an array of operations")?
+                {
+                    for field in ["page", "layer", "parent", "id"] {
+                        if field == "layer" && op["op"] == "add_layer" {
+                            continue;
+                        }
+                        if let Some(value) = op.get_mut(field).filter(|v| !v.is_null()) {
+                            self.resolve(scene, value, field, true)?;
+                        }
+                    }
+                }
+            }
+            "export" | "run" => {
+                let target = if tool == "run" {
+                    &mut args["target"]
+                } else {
+                    args
+                };
+                for (key, field) in [("pages", "page"), ("blocks", "block")] {
+                    if let Some(ids) = target.get_mut(key).and_then(Value::as_array_mut) {
+                        for id in ids {
+                            self.resolve(scene, id, field, false)?;
+                        }
+                    }
+                }
+                if let Some(area) = target.get_mut("area") {
+                    self.resolve(scene, &mut area["page"], "page", false)?;
+                    if let Some(id) = area["onto"].get_mut("layer") {
+                        self.resolve(scene, id, "layer", false)?;
+                    }
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn tree(&self, value: &mut Value) -> Result<()> {
+        value["id"] = self
+            .layer(serde_json::from_value(value["id"].take())?)?
+            .into();
+        for field in ["mask", "cleanup"] {
+            if let Some(part) = value.get_mut(field).filter(|part| part.get("id").is_some()) {
+                self.tree(part)?;
+            }
+        }
+        if let Some(children) = value.get_mut("children").and_then(Value::as_array_mut) {
+            for child in children {
+                self.tree(child)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn answer(&self, query: &Query, value: &mut Value) -> Result<()> {
+        match query {
+            Query::GetProject => {
+                value
+                    .as_object_mut()
+                    .context("expected a project")?
+                    .remove("id");
+                for (index, page) in value["pages"]
+                    .as_array_mut()
+                    .context("expected pages")?
+                    .iter_mut()
+                    .enumerate()
+                {
+                    page["id"] = self
+                        .page(serde_json::from_value(page["id"].take())?)?
+                        .into();
+                    page["number"] = (index + 1).into();
+                }
+            }
+            Query::GetPage { page } => {
+                value["id"] = self.page(*page)?.into();
+                for layer in value["layers"].as_array_mut().context("expected layers")? {
+                    self.tree(layer)?;
+                }
+            }
+            Query::GetLayer { .. } => self.tree(value)?,
+            _ => bail!("unsupported panel query"),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn change(&mut self, change: &Change) -> Result<Value> {
+        let mut created = Vec::new();
+        for object in &change.created {
+            let (id, label) = match object {
+                Created::Page { id, label } => {
+                    self.pages.insert(*id);
+                    (self.page(*id)?, label)
+                }
+                Created::Layer { id, label } => {
+                    if !self.blocks.contains(id) {
+                        self.layers.insert(*id);
+                    }
+                    (self.layer(*id)?, label)
+                }
+            };
+            created.push(json!({"id":id, "label":label}));
+        }
+        let pages = |ids: &[PageId]| {
+            ids.iter()
+                .map(|id| self.page(*id))
+                .collect::<Result<Vec<_>>>()
+        };
+        Ok(json!({
+            "created":created,
+            "added":pages(&change.pages.added)?,
+            "removed":pages(&change.pages.removed)?,
+            "reordered":change.pages.reordered,
+            "pages":change.pages.changed.iter().map(|id| self.page(*id)).collect::<Result<Vec<_>>>()?,
+            "changed":change.layers.iter().map(|id| self.layer(*id)).collect::<Result<Vec<_>>>()?,
+        }))
+    }
+
+    pub(crate) fn event_page(&self, value: &mut Value) -> Result<()> {
+        if let Some(id) = value.get_mut("page") {
+            *id = self.page(serde_json::from_value(id.take())?)?.into();
+        }
+        Ok(())
+    }
+
+    fn error(&self, error: ToolExecutionError) -> ToolExecutionError {
+        let message = error.to_string();
+        if message.len() < 36 || !message.contains('-') {
+            return error;
+        }
+        let mut short = message.clone();
+        for (i, id) in self.pages.iter().enumerate() {
+            short = short.replace(&id.to_string(), &format!("p{}", i + 1));
+        }
+        for (kind, ids) in [("b", &self.blocks), ("l", &self.layers)] {
+            for (i, id) in ids.iter().enumerate() {
+                short = short.replace(&id.to_string(), &format!("{kind}{}", i + 1));
+            }
+        }
+        if short == message {
+            error
+        } else {
+            failed(short)
+        }
+    }
+}
+
+/// Resolve a panel call after validating its short form, before deserializing
+/// it into the same typed arguments as the MCP tool.
+pub struct Panel<T>(pub T);
+
+impl<T: Tool<Error = ToolExecutionError>> Tool for Panel<T> {
+    const NAME: &'static str = T::NAME;
+    type Args = Value;
+    type Output = T::Output;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        self.0.description()
+    }
+    fn annotations(&self) -> ToolAnnotations {
+        self.0.annotations()
+    }
+
+    fn parameters(&self) -> Value {
+        fn adapt(schema: &mut Value, field: &str, edit: bool) {
+            let Some(obj) = schema.as_object_mut() else {
+                return;
+            };
+            let label = edit
+                && matches!(field, "page" | "layer" | "parent" | "id")
+                && obj.get("type").is_some_and(|t| {
+                    t == "string"
+                        || t.as_array()
+                            .is_some_and(|values| values.iter().any(|v| v == "string"))
+                });
+            if obj.get("format").is_some_and(|f| f == "uuid") || label {
+                let prefix = match field {
+                    "page" | "pages" => "p",
+                    "blocks" => "b",
+                    "parent" | "layer" => "[bl]",
+                    "id" => "",
+                    _ => return,
+                };
+                let pattern = match (prefix, label) {
+                    ("", _) => r"^\$[a-zA-Z0-9_.-]+$".to_owned(),
+                    (_, true) => format!(r"^({prefix}[1-9][0-9]*|\$[a-zA-Z0-9_.-]+)$"),
+                    _ => format!("^{prefix}[1-9][0-9]*$"),
+                };
+                obj.remove("format");
+                obj.remove("description");
+                obj.insert("pattern".into(), pattern.into());
+            }
+            if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+                for (key, child) in properties {
+                    adapt(child, key, edit);
+                }
+            }
+            if let Some(items) = obj.get_mut("items") {
+                adapt(items, field, edit);
+            }
+            for keyword in ["oneOf", "anyOf", "allOf"] {
+                if let Some(items) = obj.get_mut(keyword).and_then(Value::as_array_mut) {
+                    for item in items {
+                        adapt(item, field, edit);
+                    }
+                }
+            }
+        }
+        let mut schema = self.0.parameters();
+        adapt(&mut schema, "", T::NAME == "edit");
+        schema
+    }
+
+    async fn call(
+        &self,
+        context: &mut ToolContext,
+        mut args: Value,
+    ) -> Result<Self::Output, Self::Error> {
+        let tools = project(context)?;
+        let task = tools
+            .task
+            .as_ref()
+            .ok_or_else(|| failed("no active chat"))?;
+        let scene = tools.session().lock().project();
+        task.lock()
+            .arguments(&scene, Self::NAME, &mut args)
+            .map_err(failed)?;
+        let typed = serde_json::from_value(args).map_err(failed)?;
+        self.0
+            .call(context, typed)
+            .await
+            .map_err(|error| task.lock().error(error))
+    }
+}

@@ -15,7 +15,7 @@ use image::{
 };
 use koharu_pipeline::{Event, Pipeline, Request, RunId, Stage, Target};
 use koharu_renderer::Renderer;
-use koharu_scene::{Bounds, Change, LayerId, Op, PageId, Query, Session, Transform};
+use koharu_scene::{Bounds, LayerId, Op, PageId, Query, Session, Transform};
 use kurbo::{BezPath, Shape as _};
 use parking_lot::Mutex;
 use rig_agent::tool::ToolSet;
@@ -30,7 +30,7 @@ use schemars::{JsonSchema, generate::SchemaSettings};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::agent::Execution;
+use crate::{Panel, Task, agent::Execution};
 
 /// How long `wait` waits for a run to end, so an agent following a run
 /// doesn't spend a turn on every look, as Codex waits on a long command for
@@ -47,6 +47,7 @@ pub struct Tools {
     session: Arc<Mutex<Session>>,
     pipeline: Pipeline,
     renderer: Renderer,
+    pub(crate) task: Option<Arc<Mutex<Task>>>,
 }
 
 impl Tools {
@@ -57,6 +58,7 @@ impl Tools {
             session,
             pipeline,
             renderer,
+            task: None,
         }
     }
 
@@ -73,6 +75,25 @@ impl Tools {
         tools.add_tool(Unload);
         tools.add_tool(View);
         tools
+    }
+
+    pub fn panel_toolset() -> ToolSet {
+        let mut tools = ToolSet::default();
+        tools.add_tool(Panel(GetProject));
+        tools.add_tool(Panel(GetPage));
+        tools.add_tool(Panel(GetLayer));
+        tools.add_tool(Panel(Edit));
+        tools.add_tool(Panel(Run));
+        tools.add_tool(Panel(Wait));
+        tools.add_tool(Panel(Stop));
+        tools.add_tool(Panel(Unload));
+        tools.add_tool(Panel(View));
+        tools
+    }
+
+    pub fn for_chat(mut self, task: Arc<Mutex<Task>>) -> Self {
+        self.task = Some(task);
+        self
     }
 
     pub fn session(&self) -> &Arc<Mutex<Session>> {
@@ -112,10 +133,36 @@ impl Tools {
 
     /// The project's outline, which goes with each of the agent's requests.
     pub fn context(&self) -> anyhow::Result<Value> {
-        let answer = self.session.lock().query(Query::GetProject)?;
-        let mut project = serde_json::to_value(answer)?;
-        outline(&mut project);
-        Ok(project)
+        self.read(Query::GetProject, outline)
+    }
+
+    fn read(&self, query: Query, cut: fn(&mut Value)) -> anyhow::Result<Value> {
+        let (scene, answer) = {
+            let session = self.session.lock();
+            (session.project(), session.query(query.clone())?)
+        };
+        let mut answer = serde_json::to_value(answer)?;
+        cut(&mut answer);
+        if let Some(task) = &self.task {
+            let mut task = task.lock();
+            task.observe(&scene)?;
+            task.answer(&query, &mut answer)?;
+        }
+        Ok(answer)
+    }
+
+    pub fn apply(
+        &self,
+        session: &mut Session,
+        edit: koharu_scene::Edit,
+    ) -> Result<Value, ToolExecutionError> {
+        let change = session.apply(edit).map_err(failed)?;
+        if let Some(task) = &self.task {
+            let mut task = task.lock();
+            task.observe(&session.project()).map_err(failed)?;
+            return task.change(&change).map_err(failed);
+        }
+        serde_json::to_value(change).map_err(failed)
     }
 }
 
@@ -268,7 +315,7 @@ struct Edit;
 impl Tool for Edit {
     const NAME: &'static str = "edit";
     type Args = EditArgs;
-    type Output = Change;
+    type Output = Value;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
@@ -281,13 +328,13 @@ impl Tool for Edit {
         schema::<EditArgs>()
     }
 
-    async fn call(&self, context: &mut ToolContext, args: EditArgs) -> Result<Change, Self::Error> {
+    async fn call(&self, context: &mut ToolContext, args: EditArgs) -> Result<Value, Self::Error> {
         let edit = koharu_scene::Edit {
             label: args.label,
             ops: args.ops,
         };
         Tools::write(context, move |tools| {
-            tools.session.lock().apply(edit).map_err(failed)
+            tools.apply(&mut tools.session.lock(), edit)
         })
         .await
     }
@@ -378,7 +425,7 @@ struct Wait;
 impl Tool for Wait {
     const NAME: &'static str = "wait";
     type Args = WaitArgs;
-    type Output = Vec<Event>;
+    type Output = Value;
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
@@ -397,21 +444,28 @@ impl Tool for Wait {
         ToolAnnotations::default().with_read_only(true)
     }
 
-    async fn call(
-        &self,
-        context: &mut ToolContext,
-        args: WaitArgs,
-    ) -> Result<Vec<Event>, Self::Error> {
+    async fn call(&self, context: &mut ToolContext, args: WaitArgs) -> Result<Value, Self::Error> {
         let tools = project(context)?;
         let history = tools.pipeline.history(args.run, WAIT);
-        if let Some(execution) = context.scope::<Execution>() {
+        let events: Vec<Event> = if let Some(execution) = context.scope::<Execution>() {
             tokio::select! {
                 _ = execution.stop.cancelled() => Err(failed("interrupted")),
                 result = history => result.map_err(failed),
             }
         } else {
             history.await.map_err(failed)
+        }?;
+        let mut answer = serde_json::to_value(events).map_err(failed)?;
+        if let Some(task) = &tools.task {
+            let task = task.lock();
+            for event in answer.as_array_mut().into_iter().flatten() {
+                task.event_page(event).map_err(failed)?;
+                if let Some(outcome) = event.get_mut("outcome") {
+                    task.event_page(outcome).map_err(failed)?;
+                }
+            }
         }
+        Ok(answer)
     }
 }
 
@@ -489,14 +543,9 @@ async fn query(
     cut: fn(&mut Value),
 ) -> Result<Value, ToolExecutionError> {
     let tools = project(context)?;
-    tokio::task::spawn_blocking(move || {
-        let answer = tools.session.lock().query(query).map_err(failed)?;
-        let mut answer = serde_json::to_value(answer).map_err(failed)?;
-        cut(&mut answer);
-        Ok(answer)
-    })
-    .await
-    .map_err(failed)?
+    tokio::task::spawn_blocking(move || tools.read(query, cut).map_err(failed))
+        .await
+        .map_err(failed)?
 }
 
 /// Takes each page's size and scan out of a project, which the page's own
@@ -631,6 +680,114 @@ mod tests {
             Some(Created::Page { id, .. }) => *id,
             _ => panic!("{change:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn panel_refs_survive_reordering_and_are_never_reused() {
+        let (_dir, tools) = open();
+        let second = add_page(&tools, 140, 100);
+        let first = add_page(&tools, 120, 100);
+        let book = Arc::new(Mutex::new(Task::default()));
+        let panel = tools.clone().for_chat(book.clone());
+        let outline = panel.context().unwrap();
+        assert_eq!(outline["pages"][0]["id"], "p1");
+        assert!(!outline.to_string().contains(&first.to_string()));
+        assert_eq!(tools.context().unwrap()["pages"][0]["id"], json!(first));
+        let mut context = panel.tool_context();
+        let edit = json!({"label":"letter", "ops":[
+            {"op":"move_page","page":"p1","index":1},
+            {"op":"add_layer","id":"$line","page":"p1","index":0,"layer":{"kind":"block","source":{}}},
+            {"op":"set_text","layer":"$line","text":second.to_string()},
+            {"op":"set_attribute","layer":"$line","namespace":"note","key":"id","value":"p2"}
+        ]});
+        assert_eq!(refusal(&Panel(Edit).parameters(), &edit), None);
+        let result = Panel(Edit).call(&mut context, edit).await.unwrap();
+        assert!(!result.to_string().contains(&first.to_string()));
+        assert_eq!(panel.context().unwrap()["pages"][1]["id"], "p1");
+        let value = Panel(GetPage)
+            .call(&mut context, json!({"page":"p1"}))
+            .await
+            .unwrap();
+        assert_eq!(value["size"]["width"], 120);
+        assert_eq!(value["layers"][0]["id"], "b1");
+        let layer = Panel(GetLayer)
+            .call(&mut context, json!({"layer":"b1"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            layer["translation"]["content"][0]["insert"],
+            second.to_string()
+        );
+        assert_eq!(layer["attributes"]["note"]["id"], "p2");
+        assert!(layer["mask"]["id"].as_str().unwrap().starts_with('l'));
+        let outside = GetPage
+            .call(&mut tools.tool_context(), PageArgs { page: first })
+            .await
+            .unwrap();
+        assert_eq!(outside["id"], json!(first));
+        assert_ne!(outside["layers"][0]["id"], "b1");
+        let saved = serde_json::to_vec(&*book.lock()).unwrap();
+        let reopened = tools.for_chat(Arc::new(Mutex::new(
+            serde_json::from_slice(&saved).unwrap(),
+        )));
+        let mut context = reopened.tool_context();
+        Panel(Edit)
+            .call(
+                &mut context,
+                json!({"label":"replace","ops":[
+                    {"op":"remove_layer","layer":"b1"},
+                    {"op":"add_layer","page":"p1","index":0,"layer":{"kind":"block","source":{}}}
+                ]}),
+            )
+            .await
+            .unwrap();
+        for id in ["b1", "b01", "p1", "b404"] {
+            assert!(
+                Panel(GetLayer)
+                    .call(&mut context, json!({"layer":id}))
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(
+            Panel(GetPage)
+                .call(&mut context, json!({"page":first}))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            Panel(GetLayer)
+                .call(&mut context, json!({"layer":"b2"}))
+                .await
+                .unwrap()["id"],
+            "b2"
+        );
+    }
+
+    #[test]
+    fn panel_schemas_validate_handles_without_changing_external_tools() {
+        let fields = Panel(GetPage).parameters();
+        assert_eq!(refusal(&fields, &json!({"page":"p5"})), None, "{fields}");
+        // Rig's structural check deliberately ignores pattern and format.
+        // Runtime validation belongs to the panel adapter and scene ID types.
+        assert_eq!(fields["properties"]["page"]["pattern"], "^p[1-9][0-9]*$");
+        assert_eq!(GetPage.parameters()["properties"]["page"]["format"], "uuid");
+        assert!(serde_json::from_value::<PageArgs>(json!({"page":"p5"})).is_err());
+        let schemas = Tools::panel_toolset().tool_definitions();
+        let size: usize = schemas
+            .iter()
+            .map(|tool| {
+                let parameters = tool.parameters.to_string();
+                assert!(
+                    !parameters.contains(r#""$ref":"#)
+                        && !parameters.contains(r#""format":"uuid""#),
+                    "{}",
+                    tool.name.as_str()
+                );
+                parameters.len() + tool.description.len()
+            })
+            .sum();
+        assert!(size < 32_000, "{size} characters");
     }
 
     /// Some providers refuse a tool schema that refers to definitions.
@@ -789,7 +946,7 @@ mod tests {
             .await
             .expect("the run's events");
         assert_eq!(
-            events.last().map(|event| json!(event)),
+            events.as_array().and_then(|events| events.last()).cloned(),
             Some(json!({"kind": "ended", "run": run, "outcome": {"kind": "done"}}))
         );
     }

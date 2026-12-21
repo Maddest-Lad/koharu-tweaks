@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use koharu_agent::Event;
+use koharu_agent::{Event, Task};
 use koharu_llm::Context;
 use koharu_scene::{Session, Uuid};
 use parking_lot::Mutex;
@@ -93,6 +93,7 @@ pub(crate) struct Chat {
     id: String,
     key: Key,
     pub work: tokio::sync::Mutex<Conversation>,
+    pub task: Arc<Mutex<Task>>,
     head: Mutex<Head>,
 }
 
@@ -113,6 +114,7 @@ struct Write {
     chat: String,
     entry: Entry,
     context: Option<(i64, Context)>,
+    task: Option<Task>,
 }
 
 #[derive(Default)]
@@ -156,7 +158,7 @@ impl History {
                 CREATE TABLE IF NOT EXISTS chats(
                     id TEXT PRIMARY KEY, project TEXT NOT NULL, path TEXT NOT NULL,
                     title TEXT, model TEXT, active INTEGER NOT NULL, updated INTEGER NOT NULL,
-                    checkpoint INTEGER NOT NULL DEFAULT 0, context BLOB
+                    checkpoint INTEGER NOT NULL DEFAULT 0, context BLOB, task BLOB
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS active_chat ON chats(project,path) WHERE active=1;
                 CREATE TABLE IF NOT EXISTS entries(
@@ -192,6 +194,12 @@ impl History {
                     tx.execute(
                         "UPDATE chats SET title=coalesce(title,substr(?,1,96)),model=?,updated=? WHERE id=?",
                         params![prompt, model, entry.at, write.chat],
+                    )?;
+                }
+                if let Some(task) = &write.task {
+                    tx.execute(
+                        "UPDATE chats SET task=? WHERE id=?",
+                        params![serde_json::to_vec(task)?, write.chat],
                     )?;
                 }
                 if let Some((through, context)) = &write.context {
@@ -278,6 +286,13 @@ impl History {
             "SELECT checkpoint,context,(SELECT coalesce(max(seq),0) FROM entries WHERE chat=?) FROM chats WHERE id=?",
             params![id, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        let task: Option<Vec<u8>> =
+            tx.query_row("SELECT task FROM chats WHERE id=?", [&id], |row| row.get(0))?;
+        let task = task
+            .as_deref()
+            .map(serde_json::from_slice::<Task>)
+            .transpose()?
+            .unwrap_or_default();
         let mut context = Context::default();
         if let Some(saved) = saved {
             let messages: Vec<Message> = serde_json::from_slice(&saved)?;
@@ -293,6 +308,7 @@ impl History {
             session: Uuid::now_v7().to_string(),
             key,
             id,
+            task: Arc::new(Mutex::new(task)),
             work: tokio::sync::Mutex::new(Conversation {
                 context,
                 ..Default::default()
@@ -338,8 +354,15 @@ impl History {
             at: now(),
             event,
         };
+        let task = match &entry.event {
+            AgentEvent::Event {
+                event: Event::Text { .. } | Event::Reasoning { .. } | Event::ToolInput { .. },
+            } => None,
+            _ => Some(chat.task.lock().clone()),
+        };
         let mut db = self.db.lock();
         db.pending.push_back(Write {
+            task,
             chat: chat.id.clone(),
             entry: entry.clone(),
             context: checkpoint,
