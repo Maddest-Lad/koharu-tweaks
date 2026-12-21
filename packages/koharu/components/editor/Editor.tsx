@@ -86,7 +86,6 @@ export function Editor() {
               panelRef={inspector}
               defaultSize='340px'
               minSize='280px'
-              maxSize='480px'
               collapsible
               collapsedSize='48px'
               groupResizeBehavior='preserve-pixel-size'
