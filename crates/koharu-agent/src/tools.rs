@@ -40,6 +40,10 @@ const WAIT: Duration = Duration::from_secs(30);
 /// The longer side of what `view` shows, as translation's sight is.
 const SIGHT: u32 = 1280;
 
+type Journal = dyn Fn(&koharu_scene::Project, &koharu_scene::PageChanges, &Task, &Value) -> anyhow::Result<()>
+    + Send
+    + Sync;
+
 /// What the tools work on: one open project, with the pipeline that runs its
 /// stages and the renderer that draws its pages.
 #[derive(Clone)]
@@ -48,6 +52,7 @@ pub struct Tools {
     pub(crate) pipeline: Pipeline,
     renderer: Renderer,
     pub(crate) task: Option<Arc<Mutex<Task>>>,
+    journal: Option<Arc<Journal>>,
 }
 
 impl Tools {
@@ -59,6 +64,7 @@ impl Tools {
             pipeline,
             renderer,
             task: None,
+            journal: None,
         }
     }
 
@@ -98,6 +104,22 @@ impl Tools {
         self
     }
 
+    pub fn journal(
+        mut self,
+        save: impl Fn(
+            &koharu_scene::Project,
+            &koharu_scene::PageChanges,
+            &Task,
+            &Value,
+        ) -> anyhow::Result<()>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.journal = Some(Arc::new(save));
+        self
+    }
+
     pub fn session(&self) -> &Arc<Mutex<Session>> {
         &self.session
     }
@@ -120,7 +142,11 @@ impl Tools {
         let tools = project(context)?;
         let execution = context.scope::<Execution>();
         tokio::task::spawn_blocking(move || {
-            let result = write(tools);
+            let task = tools.task.clone();
+            let result = write(tools).map_err(|error| match task {
+                Some(task) => task.lock().error(error),
+                None => error,
+            });
             if let Some(execution) = execution {
                 match &result {
                     Ok(value) => execution.finish(serde_json::to_value(value).ok(), None),
@@ -173,10 +199,19 @@ impl Tools {
             )
             .map_err(failed)?;
             let before = session.project();
-            let change = session.apply(edit).map_err(failed)?;
-            let scene = session.project();
-            task.observe(&scene).map_err(failed)?;
-            return task.change(&before, &scene, &change).map_err(failed);
+            let mut next = task.clone();
+            let (_, receipt) = session
+                .apply_with(edit, |scene, pages, layers, created| {
+                    next.observe(scene)?;
+                    let result = next.change(&before, scene, pages, layers, created)?;
+                    if let Some(save) = &self.journal {
+                        save(scene, pages, &next, &result)?;
+                    }
+                    anyhow::Ok(result)
+                })
+                .map_err(failed)?;
+            *task = next;
+            return Ok(receipt);
         }
         serde_json::to_value(session.apply(edit).map_err(failed)?).map_err(failed)
     }
@@ -1130,6 +1165,11 @@ mod tests {
         assert_eq!(change, json!({"changed":["b1"]}));
         let noop = Panel(Edit).call(&mut ctx, edit).await.unwrap();
         assert_eq!(noop, json!({"noop":true}));
+        let style = json!({"label":"style","ops":[{"op":"update_meta","patch":{
+            "styles":{"rounded":{"Latn":{"italic":true}}}
+        }}]});
+        let changed = Panel(Edit).call(&mut ctx, style).await.unwrap();
+        assert_eq!(changed, json!({"metadata_changed":true}));
         let page = tools.session.lock().project().pages().next().unwrap().id;
         let run = RunId(2);
         let mut task = tools.task.as_ref().unwrap().lock();

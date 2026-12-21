@@ -6,12 +6,12 @@ pub(crate) mod guard;
 pub(crate) mod review;
 pub(crate) mod texts;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use indexmap::IndexSet;
 use koharu_pipeline::Translations;
-use koharu_scene::{Change, Content, Created, LayerId, PageId, Project, ProjectId, Query};
+use koharu_scene::{Content, Created, LayerId, PageChanges, PageId, Project, ProjectId, Query};
 use rig_core::{
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolExecutionError},
@@ -28,6 +28,9 @@ pub struct Task {
     project: Option<ProjectId>,
     guard: guard::Guard,
     review: review::Review,
+    // The desktop rebuilds these from submitted messages, never assistant text.
+    #[serde(skip)]
+    instructions: Vec<String>,
     deferred: BTreeMap<LayerId, deferred::Deferred>,
     problems: BTreeMap<LayerId, String>,
     pages: IndexSet<PageId>,
@@ -42,6 +45,39 @@ pub struct Task {
 }
 
 impl Task {
+    /// Keep the initial assignment and the most recent corrections nearby.
+    /// The transcript holds every message even when the model window shrinks.
+    pub fn instruction(&mut self, prompt: &str) {
+        if self.instructions.len() == 9 {
+            self.instructions.remove(1);
+        }
+        self.instructions.push(prompt.to_owned());
+    }
+
+    pub(crate) fn recall(
+        &self,
+        history: &[std::sync::Arc<rig_core::completion::Message>],
+        pending: &rig_core::completion::Message,
+    ) -> Vec<&str> {
+        let mut budget = 8192;
+        let mut recalled = Vec::new();
+        for text in &self.instructions {
+            let request = rig_core::completion::Message::user(text.clone());
+            if pending == &request
+                || history.iter().any(|m| **m == request)
+                || recalled.contains(&text.as_str())
+            {
+                continue;
+            }
+            // Do not truncate an instruction in the middle of a qualification.
+            if text.len() <= budget {
+                recalled.push(text.as_str());
+                budget -= text.len();
+            }
+        }
+        recalled
+    }
+
     pub(crate) fn observe(&mut self, scene: &Project) -> Result<()> {
         ensure!(
             *self.project.get_or_insert(scene.id()) == scene.id(),
@@ -147,11 +183,22 @@ impl Task {
     fn arguments(&self, scene: &Project, tool: &str, args: &mut Value) -> Result<()> {
         ensure!(self.project == Some(scene.id()), "wrong project");
         match tool {
-            "get_page" | "view" => self.resolve(scene, &mut args["page"], "page", false)?,
-            "get_layer" => self.resolve(scene, &mut args["layer"], "layer", false)?,
+            "get_page" | "view" => self.resolve(
+                scene,
+                args.get_mut("page").context("expected page")?,
+                "page",
+                false,
+            )?,
+            "get_layer" => self.resolve(
+                scene,
+                args.get_mut("layer").context("expected layer")?,
+                "layer",
+                false,
+            )?,
             "edit" => {
-                for op in args["ops"]
-                    .as_array_mut()
+                for op in args
+                    .get_mut("ops")
+                    .and_then(Value::as_array_mut)
                     .context("expected an array of operations")?
                 {
                     for field in ["page", "layer", "parent", "id"] {
@@ -166,7 +213,7 @@ impl Task {
             }
             "export" | "run" => {
                 let target = if tool == "run" {
-                    &mut args["target"]
+                    args.get_mut("target").context("expected target")?
                 } else {
                     args
                 };
@@ -177,9 +224,26 @@ impl Task {
                         }
                     }
                 }
-                if let Some(area) = target.get_mut("area") {
-                    self.resolve(scene, &mut area["page"], "page", false)?;
-                    if let Some(id) = area["onto"].get_mut("layer") {
+                if tool == "export" {
+                    let scope = &self.guard.scope;
+                    let pages: Option<Vec<PageId>> =
+                        serde_json::from_value(target["pages"].clone())?;
+                    ensure!(
+                        scope.layers.is_empty()
+                            && pages.as_ref().map_or_else(
+                                || scope.pages.is_empty(),
+                                |ids| ids.iter().all(|page| scope.includes(*page)),
+                            ),
+                        "out_of_scope export"
+                    );
+                } else if let Some(area) = target.get_mut("area") {
+                    self.resolve(
+                        scene,
+                        area.get_mut("page").context("expected area page")?,
+                        "page",
+                        false,
+                    )?;
+                    if let Some(id) = area.get_mut("onto").and_then(|onto| onto.get_mut("layer")) {
                         self.resolve(scene, id, "layer", false)?;
                     }
                 }
@@ -271,18 +335,20 @@ impl Task {
         &mut self,
         before: &Project,
         scene: &Project,
-        change: &Change,
+        pages: &PageChanges,
+        layers: &BTreeSet<LayerId>,
+        objects: &[Created],
     ) -> Result<Value> {
-        for &id in &change.layers {
+        for &id in layers {
             if scene.layer(id).is_ok() {
                 self.guard.seen.insert(id, Self::stamp(scene, id)?);
             } else {
                 self.guard.seen.remove(&id);
             }
         }
-        self.changed(before, scene, change)?;
+        self.changed(before, scene, pages, layers)?;
         let mut created = Vec::new();
-        for object in &change.created {
+        for object in objects {
             let (id, label) = match object {
                 Created::Page { id, label } => {
                     self.pages.insert(*id);
@@ -302,27 +368,31 @@ impl Task {
         if !created.is_empty() {
             result["created"] = Value::Array(created);
         }
-        if !change.pages.removed.is_empty() {
+        if !pages.removed.is_empty() {
             result["removed"] = json!(
-                change
-                    .pages
+                pages
                     .removed
                     .iter()
                     .map(|id| self.page(*id))
                     .collect::<Result<Vec<_>>>()?
             );
         }
-        if change.pages.reordered {
+        if pages.reordered {
             result["reordered"] = true.into();
         }
-        if change.layers.is_empty() {
-            for id in &change.pages.changed {
+        // Changing a project style invalidates every page for rendering.
+        // It is one metadata update even if the project has no pages yet.
+        let metadata = before.meta() != scene.meta();
+        if metadata {
+            result["metadata_changed"] = true.into();
+        }
+        if layers.is_empty() && !metadata {
+            for id in &pages.changed {
                 changed.push(self.page(*id)?);
             }
         } else {
-            for id in &change.layers {
-                if !change
-                    .created
+            for id in layers {
+                if !objects
                     .iter()
                     .any(|obj| matches!(obj, Created::Layer { id: created, .. } if id == created))
                 {
@@ -378,7 +448,7 @@ impl Task {
         Ok(())
     }
 
-    fn error(&self, error: ToolExecutionError) -> ToolExecutionError {
+    pub(crate) fn error(&self, error: ToolExecutionError) -> ToolExecutionError {
         let message = error.to_string();
         if message.len() < 36 || !message.contains('-') {
             return error;
@@ -496,5 +566,48 @@ impl<T: Tool<Error = ToolExecutionError>> Tool for Panel<T> {
             .call(context, typed)
             .await
             .map_err(|error| task.lock().error(error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_and_area_resolve_only_their_typed_targets_inside_the_assignment() {
+        let (_dir, session) = texts::chapter();
+        let scene = session.project();
+        let page = scene.pages().next().unwrap().id;
+        let block = scene.story(page).unwrap()[0];
+        let mut task = Task::default();
+        task.begin(
+            &scene,
+            guard::Selection {
+                pages: scene.pages().take(2).map(|p| p.id).collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut export = json!({"pages":["p1"],"destination":"p1/b1.cbz"});
+        task.arguments(&scene, "export", &mut export).unwrap();
+        assert_eq!(export, json!({"pages":[page],"destination":"p1/b1.cbz"}));
+        for mut args in [
+            json!({}),
+            json!({"pages":["p1","p3"]}),
+            json!({"pages":["b1"]}),
+        ] {
+            assert!(task.arguments(&scene, "export", &mut args).is_err());
+        }
+        let mut run =
+            json!({"target":{"area":{"page":"p1","onto":{"layer":"b1"},"prompt":"p1 b1"}}});
+        task.arguments(&scene, "run", &mut run).unwrap();
+        assert_eq!(
+            run["target"]["area"],
+            json!({"page":page,"onto":{"layer":block},"prompt":"p1 b1"})
+        );
+        assert!(
+            task.arguments(&scene, "run", &mut json!({"target":{"area":"p1"}}))
+                .is_err()
+        );
     }
 }

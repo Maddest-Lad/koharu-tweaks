@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "取消",
-    "cancelled": "已取消。",
+    "cancelled": "已暫停。你可以在這裡繼續。",
     "changed": "需重新讀取",
     "confirmed": "編輯",
     "deferred": "暫緩",
@@ -42,7 +42,9 @@
     "newChat": "新對話",
     "placeholder": "讓 Koharu 處理此專案…",
     "providerChange": "此對話上次使用的是 {{model}}。送出後會將對話內容分享給 {{next}}。",
+    "readOnly": "無法驗證已儲存的工作。此對話為唯讀，開始新對話後仍會保留。",
     "reasoning": "推理",
+    "rebuilt": "已從儲存的對話中復原工作。",
     "remaining": "剩餘",
     "repetition": "多次呼叫工具都傳回相同結果，已暫停。傳送訊息即可繼續或調整方向。",
     "result": "結果",
@@ -55,6 +57,7 @@
     "title": "代理",
     "toolFailed": "{{tool}} 失敗",
     "toolInterrupted": "已中斷 {{tool}}",
+    "unreadable": "無法讀取這部分對話。",
     "used": "已使用 {{tool}}",
     "using": "正在使用 {{tool}}",
     "working": "正在工作…"

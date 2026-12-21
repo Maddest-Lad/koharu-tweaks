@@ -113,12 +113,27 @@ pub(crate) struct Execution {
     batch: AtomicBool,
     cycles: parking_lot::Mutex<Cycles>,
     pending: parking_lot::Mutex<Option<(u64, String)>>,
+    // Rig commits a whole batch together. A worker can finish successfully
+    // even when a later call prevents that batch from entering model history.
+    receipts: parking_lot::Mutex<String>,
     events: Events,
 }
 
 impl Execution {
     pub(crate) fn finish(&self, result: Option<Value>, error: Option<String>) {
         if let Some((call, tool)) = self.pending.lock().take() {
+            if error.is_none()
+                && let Some(value) = &result
+                && matches!(
+                    tool.as_str(),
+                    "edit" | "import" | "export" | "run" | "mark_reviewed"
+                )
+                && value["noop"] != true
+            {
+                self.receipts
+                    .lock()
+                    .push_str(&format!("\nConfirmed {tool}: {value}"));
+            }
             (self.events)(Event::ToolFinished {
                 call,
                 tool,
@@ -184,6 +199,7 @@ impl Agent {
             batch: AtomicBool::new(false),
             cycles: Default::default(),
             pending: parking_lot::Mutex::new(None),
+            receipts: Default::default(),
             events: Arc::new(events),
         });
         let mut retry = true;
@@ -221,8 +237,9 @@ impl Agent {
                 run.record(vec![prompt]);
             }
             let note = format!(
-                "[Interrupted. Check the current project before continuing. Do not repeat completed actions.]\n{}",
-                run.partial
+                "[Interrupted. Check the current project before continuing. Do not repeat completed actions.]\n{}{}",
+                run.partial,
+                execution.receipts.lock().as_str()
             );
             run.record(vec![Message::assistant(note)]);
             self.context = std::mem::take(&mut run.context);
@@ -498,6 +515,11 @@ impl AgentHook for Calls {
             tool: name.clone(),
             arguments: arguments.clone(),
         });
+        if self.execution.stop.is_cancelled() {
+            self.execution
+                .finish(None, Some("interrupted before execution".into()));
+            return DispatchAction::skip("interrupted before execution");
+        }
         let refusal = self
             .schemas
             .get(name)
@@ -609,6 +631,7 @@ impl AgentHook for Window {
         );
         run.prompt = Some(event.prompt.clone());
         run.partial.clear();
+        self.execution.receipts.lock().clear();
         self.execution.batch.store(false, Ordering::Release);
         tokio::select! {
             biased;
@@ -619,10 +642,17 @@ impl AgentHook for Window {
         patch.history = Some(run.context.messages().to_vec());
         // The live assignment remains outside compactable history. Rig
         // applies this document only to the request being prepared.
-        let project = match self.tools.context() {
+        let mut project = match self.tools.context() {
             Ok(project) => project,
             Err(e) => return CompletionCallAction::stop(e.to_string()),
         };
+        if let Some(task) = &self.tools.task {
+            let task = task.lock();
+            let earlier = task.recall(run.context.messages(), event.prompt);
+            if !earlier.is_empty() {
+                project["task"]["earlier_instructions"] = json!(earlier);
+            }
+        }
         patch.extra_context.push(Document {
             id: "project".to_owned(),
             text: project.to_string(),
@@ -677,6 +707,9 @@ impl AgentHook for Window {
             gained.pop();
         }
         if !gained.is_empty() {
+            if gained.iter().any(|message| matches!(message, Message::Assistant(turn) if turn.tool_calls().next().is_some())) {
+                self.execution.receipts.lock().clear();
+            }
             run.prompt = None;
             run.record(gained);
         }
@@ -753,12 +786,17 @@ mod tests {
 
     #[tokio::test]
     async fn repetition_pauses_a_read_or_a_cycle_and_allows_a_redirect() {
-        for cycle in [vec!["get_project"], vec!["get_project", "get_texts"]] {
+        // The first get_texts changes the next outline's delivery count.
+        // Only identical cycles after that point count towards a pause.
+        for (cycle, progress) in [
+            (vec!["get_project"], 0),
+            (vec!["get_project", "get_texts"], 1),
+        ] {
             let (_dir, tools, _) = project();
             let mut turns: Vec<_> = cycle
                 .iter()
                 .cycle()
-                .take(cycle.len() * 4)
+                .take(progress + cycle.len() * 4)
                 .enumerate()
                 .map(|(i, tool)| call(&format!("c{i}"), tool, json!({})))
                 .collect();
@@ -775,8 +813,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.is::<RepeatedCalls>(), "{error:#}");
-            assert_eq!(model.request_count(), cycle.len() * 4);
-            let warned = format!("{:?}", model.requests()[cycle.len() * 3]);
+            assert_eq!(model.request_count(), progress + cycle.len() * 4);
+            let warned = format!("{:?}", model.requests()[progress + cycle.len() * 3]);
             assert!(warned.contains(GUIDANCE), "{warned}");
             let answer = agent
                 .run(
@@ -892,7 +930,7 @@ mod tests {
             reply("Two issues remain."),
         ]);
         let mut agent = Agent::new(
-            tools,
+            tools.clone(),
             Tools::panel_toolset(),
             model.clone().erase(),
             Context::default(),
@@ -908,6 +946,33 @@ mod tests {
             request.contains("removed") && request.contains("empty translation"),
             "{request}"
         );
+        let read = || {
+            let scene = tools.session().lock().project();
+            let mut answer = serde_json::to_value(scene.page(page).unwrap()).unwrap();
+            tools.task.as_ref().unwrap().lock().answer(
+                &scene,
+                &koharu_scene::Query::GetPage { page },
+                &mut answer,
+                &koharu_pipeline::Translations::default(),
+            )
+        };
+        let issues = || tools.context().unwrap()["task"]["progress"]["issues"].clone();
+        read().unwrap();
+        assert_eq!(issues().as_object().unwrap().len(), 2);
+        tools
+            .session()
+            .lock()
+            .apply(
+                serde_json::from_value(json!({"label":"manual","ops":[
+                    {"op":"set_text","layer":ids[2],"text":"Editor's translation"}
+                ]}))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(issues().as_object().unwrap().len(), 2);
+        read().unwrap();
+        assert_eq!(issues().as_object().unwrap().len(), 1);
+        assert!(!issues().to_string().contains("empty translation"));
     }
 
     #[tokio::test]
@@ -990,6 +1055,11 @@ mod tests {
     async fn a_run_that_fills_the_window_is_summarized_and_goes_on() {
         let (_dir, tools, _) = project();
         let tools = tools.for_chat(Arc::default());
+        {
+            let mut task = tools.task.as_ref().unwrap().lock();
+            task.instruction("Preserve the names.");
+            task.instruction("Read the page.");
+        }
         let model = model(vec![
             vec![
                 MockStreamEvent::tool_call("1", "get_texts", json!({})),
@@ -1002,9 +1072,13 @@ mod tests {
         ]);
         let mut context = Context::default();
         let earlier = (0..20)
-            .flat_map(|_| {
+            .flat_map(|index| {
                 [
-                    Message::user("x".repeat(1000)),
+                    Message::user(if index == 0 {
+                        "Preserve the names.".to_owned()
+                    } else {
+                        "x".repeat(1000)
+                    }),
                     Message::assistant("y".repeat(1000)),
                 ]
             })
@@ -1030,6 +1104,10 @@ mod tests {
             let sent = rig_core::test_utils::sent_documents(&model.requests()[index]);
             assert_eq!(sent.len(), 1);
             let project: Value = serde_json::from_str(&sent[0].1).unwrap();
+            assert_eq!(
+                project["task"]["earlier_instructions"],
+                json!(["Preserve the names."])
+            );
             let progress = &project["task"]["progress"];
             assert_eq!(progress["delivered"], 1);
             assert_eq!(
@@ -1143,9 +1221,17 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_generation_keeps_text_but_never_dispatches_partial_arguments() {
-        let (_dir, tools, _) = project();
+        let (_dir, tools, page) = project();
         let model = model(vec![
             capped(),
+            // A parseable call is still unsafe when its response was cut off.
+            vec![
+                MockStreamEvent::tool_call("cutoff", "edit", add_block(page)),
+                MockStreamEvent::FinalResponse(Finish {
+                    reason: Some(FinishReason::Length),
+                    ..mock_final(Usage::default())
+                }),
+            ],
             vec![
                 MockStreamEvent::text("Unfinished sentence"),
                 MockStreamEvent::ToolCallNameDelta {
@@ -1167,7 +1253,7 @@ mod tests {
             model.clone().erase(),
             Context::default(),
         );
-        for prompt in ["First instruction", "Second instruction"] {
+        for prompt in ["First instruction", "Cut off edit", "Second instruction"] {
             assert!(
                 agent
                     .run(prompt, CancellationToken::new(), |_| {})
@@ -1190,9 +1276,10 @@ mod tests {
             .run("resume", CancellationToken::new(), |_| {})
             .await
             .unwrap();
-        let history = format!("{:?}", model.requests()[3].chat_history);
+        let history = format!("{:?}", model.requests()[4].chat_history);
         for text in [
             "First instruction",
+            "Cut off edit",
             "Second instruction",
             "Third instruction",
             "Unfinished sentence",
@@ -1207,23 +1294,33 @@ mod tests {
     #[tokio::test]
     async fn stop_after_dispatch_settles_the_write_before_a_correction() {
         let (_dir, tools, page) = project();
+        let stop = CancellationToken::new();
+        let interrupt = stop.clone();
+        let tools = tools.for_chat(Arc::default()).journal(move |_, _, _, _| {
+            interrupt.cancel();
+            Ok(())
+        });
+        let mut args = add_block(page);
+        args["ops"][0]["page"] = "p1".into();
         let model = model(vec![
-            call("write", "edit", add_block(page)),
+            vec![
+                MockStreamEvent::tool_call("write", "edit", args.clone()),
+                MockStreamEvent::tool_call("skipped", "edit", args),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
             reply("Corrected."),
         ]);
         let mut agent = Agent::new(
             tools.clone(),
-            Tools::toolset(),
+            Tools::panel_toolset(),
             model.clone().erase(),
             Context::default(),
         );
-        let stop = CancellationToken::new();
         let committed = Arc::new(AtomicBool::new(false));
         let heard = committed.clone();
         assert!(
             agent
                 .run("Add one", stop.clone(), move |event| match event {
-                    Event::ToolStarted { .. } => stop.cancel(),
                     Event::ToolFinished {
                         result: Some(_),
                         error: None,
@@ -1241,7 +1338,10 @@ mod tests {
             .unwrap();
         let history = format!("{:?}", model.requests()[1].chat_history);
         assert!(
-            history.contains("ToolCall") && history.contains("ToolResult"),
+            history.contains("ToolCall")
+                && history.contains("ToolResult")
+                && history.contains("interrupted before execution")
+                && !history.contains("Confirmed edit:"),
             "{history}"
         );
         assert_eq!(tools.session().lock().history().current, 2);

@@ -59,6 +59,7 @@ export function AgentPanel() {
     loading,
     submitting,
     unsaved,
+    recovery,
     model: previousModel,
   } = useConversation()
   const progress = useAgentProgress(session).data
@@ -82,6 +83,17 @@ export function AgentPanel() {
     const viewport = list.current
     if (viewport && following.current) viewport.scrollTop = viewport.scrollHeight
   }, [turns, shown])
+
+  // Progress details and the composer resize independently of the message list.
+  useEffect(() => {
+    const viewport = list.current
+    if (!viewport) return
+    const resize = new ResizeObserver(() => {
+      if (following.current) viewport.scrollTop = viewport.scrollHeight
+    })
+    resize.observe(viewport)
+    return () => resize.disconnect()
+  }, [preferences, shown])
 
   if (!preferences) {
     return (
@@ -153,6 +165,11 @@ export function AgentPanel() {
 
       <div className='shrink-0 p-2.5'>
         {progress && <Progress progress={progress} />}
+        {recovery && (
+          <p role='status' className='mb-2 text-[11px] leading-4 text-muted-foreground'>
+            {t(recovery === 'read_only' ? 'agent.readOnly' : 'agent.rebuilt')}
+          </p>
+        )}
         {unsaved && (
           <div role='alert' className='mb-2 text-[11px] text-destructive'>
             <p className='wrap-anywhere'>
@@ -177,6 +194,7 @@ export function AgentPanel() {
           <Textarea
             id='agent-message'
             value={prompt}
+            disabled={recovery === 'read_only'}
             aria-label={t('agent.message')}
             placeholder={t('agent.placeholder')}
             className='max-h-40 min-h-10 resize-none border-0 bg-transparent px-1 py-0.5 text-xs leading-5 shadow-none focus-visible:ring-0 dark:bg-transparent'
@@ -192,9 +210,11 @@ export function AgentPanel() {
               <PopoverTrigger
                 type='button'
                 aria-label={t('agent.model')}
+                title={model ? modelName(models, model) : undefined}
                 className={cn(
                   'flex items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/40 data-open:bg-muted data-open:text-foreground',
                   picker,
+                  'flex-1',
                 )}
               >
                 <span className='truncate'>
@@ -227,7 +247,7 @@ export function AgentPanel() {
                 ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
               ])}
               label={t('agent.reasoning')}
-              className={picker}
+              className={cn(picker, 'max-w-20 shrink-0')}
               onChange={(reasoning) =>
                 saveConfig({ ...config, reasoning: reasoning === 'default' ? null : reasoning })
               }
@@ -305,7 +325,14 @@ export function AgentPanel() {
                   type='button'
                   size='icon-sm'
                   aria-label={t('agent.send')}
-                  disabled={!prompt.trim() || !model || !session || loading || !!unsaved}
+                  disabled={
+                    !prompt.trim() ||
+                    !model ||
+                    !session ||
+                    loading ||
+                    !!unsaved ||
+                    recovery === 'read_only'
+                  }
                   className='size-7 rounded-full'
                   onClick={() => void submit()}
                 >
@@ -331,7 +358,7 @@ export function AgentPanel() {
 
   function submit() {
     const message = prompt.trim()
-    if (!message || !model || !session || loading || unsaved) return
+    if (!message || !model || !session || loading || unsaved || recovery === 'read_only') return
     following.current = true
     submitMessage(session, message, model, agentSelection())
   }
@@ -431,6 +458,10 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
           <Markdown key={index} className='text-foreground select-text'>
             {part.text}
           </Markdown>
+        ) : part.type === 'damaged' ? (
+          <p key={index} className='text-[11px] text-destructive'>
+            {t('agent.unreadable')}
+          </p>
         ) : part.type === 'revisited' ? (
           <Fold key={index} label={t('agent.revisited')}>
             <pre className='max-h-52 overflow-auto rounded-md bg-muted p-2 text-[10px] leading-4 wrap-anywhere whitespace-pre-wrap select-text'>
@@ -476,7 +507,7 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
               { tool: part.tool },
             )}
           >
-            <pre className='max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-[10px] leading-4 whitespace-pre-wrap text-muted-foreground select-text'>
+            <pre className='max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-[10px] leading-4 wrap-anywhere whitespace-pre-wrap text-muted-foreground select-text'>
               {JSON.stringify(part.arguments, null, 2)}
             </pre>
             {part.result != null && (
@@ -488,7 +519,7 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
               </details>
             )}
             {part.error && (
-              <p className='mt-1 text-[11px] leading-4 text-destructive select-text'>
+              <p className='mt-1 text-[11px] leading-4 wrap-anywhere text-destructive select-text'>
                 {part.error}
               </p>
             )}
@@ -499,7 +530,7 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
         <p className='animate-pulse text-[11px] text-muted-foreground'>{t('agent.working')}</p>
       )}
       {turn.state === 'failed' && (
-        <p className='text-xs leading-5 text-destructive select-text'>
+        <p className='text-xs leading-5 wrap-anywhere text-destructive select-text'>
           {turn.error || t('agent.failed')}
         </p>
       )}

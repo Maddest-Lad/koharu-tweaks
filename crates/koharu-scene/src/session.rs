@@ -134,13 +134,31 @@ impl Session {
 
     /// Runs `edit` as one undo step. If it fails, nothing changes.
     pub fn apply(&mut self, edit: Edit) -> Result<Change> {
+        self.apply_with(edit, |_, _, _, _| Ok(()))
+            .map(|(change, ())| change)
+    }
+
+    /// Stage a durable receipt before committing an edit. The observer sees
+    /// the exact IDs allocated by this transaction, including new layers.
+    /// If it fails, the transaction rolls back without an undo step.
+    pub fn apply_with<T, E: From<Error>>(
+        &mut self,
+        edit: Edit,
+        before_commit: impl FnOnce(
+            &Project,
+            &crate::PageChanges,
+            &std::collections::BTreeSet<LayerId>,
+            &[crate::Created],
+        ) -> Result<T, E>,
+    ) -> Result<(Change, T), E> {
         let tx = self.store.begin()?;
         let (next, created) = edit::run(&self.project, &edit, &tx)?;
         tx.write_diff(&self.project, &next)?;
+        let (pages, layers) = change::changed(&self.project, &next);
+        let receipt = before_commit(&next, &pages, &layers, &created)?;
         // An edit that changes nothing still commits, so a file it added is
         // kept, but it adds no undo step.
         tx.commit()?;
-        let (pages, layers) = change::changed(&self.project, &next);
         let changed = next != self.project;
         if changed {
             let before = std::mem::replace(&mut self.project, next);
@@ -165,7 +183,7 @@ impl Session {
             // No one listening isn't a failure.
             let _ = self.changes.send(change.clone());
         }
-        Ok(change)
+        Ok((change, receipt))
     }
 
     /// The picture `layer` owns: a raster's or a mask's, or a block's mask's

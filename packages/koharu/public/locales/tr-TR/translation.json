@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "İptal",
-    "cancelled": "İptal edildi.",
+    "cancelled": "Duraklatıldı. Buradan devam edebilirsiniz.",
     "changed": "Tekrar okunmalı",
     "confirmed": "Düzenleme",
     "deferred": "Ertelenen",
@@ -42,7 +42,9 @@
     "newChat": "Yeni sohbet",
     "placeholder": "Koharu’dan bu proje üzerinde çalışmasını isteyin…",
     "providerChange": "Bu sohbette en son {{model}} kullanıldı. Gönderdiğinizde bağlam {{next}} ile paylaşılır.",
+    "readOnly": "Koharu kayıtlı görevi doğrulayamadı. Bu sohbet salt okunur. Bu sohbeti kaybetmeden yeni bir sohbet başlatabilirsiniz.",
     "reasoning": "Akıl yürütme",
+    "rebuilt": "Koharu görevi kaydedilen konuşmadan kurtardı.",
     "remaining": "Kalan",
     "repetition": "Araç çağrıları sürekli aynı sonucu verdiği için duraklatıldı. Devam etmek veya yön değiştirmek için mesaj gönderin.",
     "result": "Sonuç",
@@ -55,6 +57,7 @@
     "title": "Ajan",
     "toolFailed": "{{tool}} başarısız",
     "toolInterrupted": "{{tool}} kesintiye uğradı",
+    "unreadable": "Konuşmanın bu kısmı okunamadı.",
     "used": "{{tool}} kullanıldı",
     "using": "{{tool}} kullanılıyor",
     "working": "Çalışıyor…"

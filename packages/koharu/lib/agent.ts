@@ -19,6 +19,7 @@ import { queryClient, refresh } from './queries'
 export type Part =
   | { type: 'text'; text: string }
   | { type: 'revisited'; blocks: unknown }
+  | { type: 'damaged' }
   | { type: 'thinking'; text: string; started: number; ended: number | null }
   | {
       type: 'tool'
@@ -41,6 +42,7 @@ export type Turn =
     }
 
 interface Conversation {
+  recovery: Transcript['recovery']
   session: string | null
   id: string | null
   model: string | null
@@ -56,6 +58,7 @@ interface Conversation {
 }
 
 export const useConversation = create<Conversation>()(() => ({
+  recovery: null,
   session: null,
   id: null,
   model: null,
@@ -179,8 +182,14 @@ function append(turns: Turn[], { event, run, at }: Entry): Turn[] {
       { id: run, role: 'assistant', parts: [], state: 'running' },
     ]
   }
+  if (event.type === 'damaged' && !turns.some((turn) => turn.id === run))
+    return [
+      ...turns,
+      { role: 'assistant', id: run, parts: [{ type: 'damaged' }], state: 'cancelled' },
+    ]
   return turns.map((turn) => {
     if (turn.role !== 'assistant' || turn.id !== run) return turn
+    if (event.type === 'damaged') return { ...turn, parts: [...turn.parts, { type: 'damaged' }] }
     if (event.type === 'event') {
       return { ...turn, parts: told(turn.parts, event.event, at) }
     }
@@ -285,6 +294,7 @@ export async function restoreConversation(select?: string | null): Promise<void>
       id,
       model,
       chats,
+      recovery: snapshot.recovery,
       turns: replay(snapshot),
       first: entries[0]?.seq ?? null,
       through,

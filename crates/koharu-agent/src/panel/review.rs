@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
 use koharu_pipeline::Translations;
-use koharu_scene::{Change, Hash, LayerId, PageId, Project};
+use koharu_scene::{Hash, LayerId, PageChanges, PageId, Project};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -149,9 +149,10 @@ impl Task {
         &mut self,
         before: &Project,
         scene: &Project,
-        change: &Change,
+        pages: &PageChanges,
+        layers: &BTreeSet<LayerId>,
     ) -> Result<()> {
-        for id in &change.layers {
+        for id in layers {
             if let Some(stamp) = self.guard.seen.get(id) {
                 self.review.confirmed.insert(*id, *stamp);
                 self.problems.remove(id);
@@ -159,7 +160,7 @@ impl Task {
                 self.review.confirmed.remove(id);
             }
         }
-        for &page in &change.pages.changed {
+        for &page in &pages.changed {
             let Some(&prior) = self.review.delivered.get(&page) else {
                 continue;
             };
@@ -341,7 +342,15 @@ mod tests {
             Renderer::new(),
         )
         .for_chat(task.clone());
-        let ops:Vec<_>=(0..5).map(|n|json!({"op":"set_text","layer":scene.story(scene.pages().nth(n).unwrap().id).unwrap()[0],"text":format!("Revised {n}")})).collect();
+        let ops: Vec<_> = scene
+            .pages()
+            .take(5)
+            .enumerate()
+            .map(|(n, page)| {
+                let layer = scene.story(page.id).unwrap()[0];
+                json!({"op":"set_text","layer":layer,"text":format!("Revised {n}")})
+            })
+            .collect();
         tools
             .apply(
                 &mut tools.session().lock(),
@@ -372,7 +381,10 @@ mod tests {
         let mut session = tools.session().lock();
         let page = scene.pages().nth(7).unwrap().id;
         let block = scene.story(page).unwrap()[0];
-        session.apply(serde_json::from_value(json!({"label":"manual","ops":[{"op":"set_text","layer":block,"text":"Editor's line"}]})).unwrap()).unwrap();
+        let edit = json!({"label":"manual","ops":[{"op":"set_text","layer":block,"text":"Editor's line"}]});
+        session
+            .apply(serde_json::from_value(edit).unwrap())
+            .unwrap();
         let scene = session.project();
         let result = restored.progress(&scene, &jobs).unwrap();
         assert_eq!(result.reviewed, [(1, 7), (9, 15)]);

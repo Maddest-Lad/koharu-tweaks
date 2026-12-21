@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "取消",
-    "cancelled": "取消哉。",
+    "cancelled": "暂停了。好勒搿搭继续。",
     "changed": "要重读",
     "confirmed": "改动",
     "deferred": "暂缓",
@@ -42,7 +42,9 @@
     "newChat": "新对话",
     "placeholder": "让 Koharu 帮侬处理箇个项目…",
     "providerChange": "上趟用个模型是 {{model}}。发送后会搭 {{next}} 分享对话上下文。",
+    "readOnly": "存好个任务核实勿了，搿段对话只好看。开新对话也会保留搿段。",
     "reasoning": "推理",
+    "rebuilt": "任务已经从存好个对话里向恢复了。",
     "remaining": "剩落",
     "repetition": "工具调用几趟侪是一样个结果，已经暂停。发条消息好继续或者换个方向。",
     "result": "结果",
@@ -55,6 +57,7 @@
     "title": "智能体",
     "toolFailed": "{{tool}} 失败",
     "toolInterrupted": "{{tool}} 已经中断",
+    "unreadable": "搿段对话读勿出来。",
     "used": "用过 {{tool}}",
     "using": "正在用 {{tool}}",
     "working": "来勒处理任务…"

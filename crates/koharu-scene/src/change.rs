@@ -24,6 +24,35 @@ pub struct PageChanges {
     pub changed: BTreeSet<PageId>,
 }
 
+impl PageChanges {
+    /// Compare the affected state across separate openings. Revisions last
+    /// one session only. Include tile hashes, never their pixel data.
+    pub fn fingerprint(&self, project: &Project) -> serde_json::Result<crate::Hash> {
+        let order = (self.reordered || !self.added.is_empty() || !self.removed.is_empty())
+            .then_some(&project.order);
+        let mut pages = Vec::new();
+        let mut tiles = Vec::new();
+        for id in self.changed.iter().chain(&self.added).chain(&self.removed) {
+            let page = project.pages.get(id);
+            pages.push((id, page));
+            if let Some(page) = page {
+                for layer in crate::project::ids(&page.layers) {
+                    if let Some(map) = project.tiles(layer) {
+                        tiles.extend(map.iter().map(|(point, hash)| (layer, point, hash)));
+                    }
+                }
+            }
+        }
+        Ok(crate::Hash::of(&serde_json::to_vec(&(
+            project.id(),
+            project.meta(),
+            order,
+            pages,
+            tiles,
+        ))?))
+    }
+}
+
 /// The session's steps, as Photoshop's History panel lists the states of the
 /// current session, older first, and dims the ones a jump back would lose.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, Type, JsonSchema)]

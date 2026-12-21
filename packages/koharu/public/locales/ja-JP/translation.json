@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "キャンセル",
-    "cancelled": "キャンセルしました。",
+    "cancelled": "一時停止しました。ここから続けられます。",
     "changed": "再読が必要",
     "confirmed": "編集",
     "deferred": "保留中",
@@ -42,7 +42,9 @@
     "newChat": "新しいチャット",
     "placeholder": "Koharuにこのプロジェクトの作業を依頼…",
     "providerChange": "前回は {{model}} を使用しました。送信すると {{next}} に会話の内容が共有されます。",
+    "readOnly": "保存したタスクを確認できないため、このチャットは読み取り専用です。履歴を残して新しいチャットを始められます。",
     "reasoning": "推論",
+    "rebuilt": "保存された会話からタスクを復元しました。",
     "remaining": "残り",
     "repetition": "ツールの実行結果が繰り返し同じだったため、一時停止しました。メッセージを送信して続行するか、方針を変更してください。",
     "result": "結果",
@@ -55,6 +57,7 @@
     "title": "エージェント",
     "toolFailed": "{{tool}} が失敗しました",
     "toolInterrupted": "{{tool}} を中断しました",
+    "unreadable": "会話のこの部分を読み取れませんでした。",
     "used": "{{tool}} を使用しました",
     "using": "{{tool}} を使用中",
     "working": "作業中…"

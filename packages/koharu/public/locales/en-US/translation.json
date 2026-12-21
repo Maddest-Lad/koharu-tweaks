@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "Cancel",
-    "cancelled": "Cancelled.",
+    "cancelled": "Paused. You can continue here.",
     "changed": "Reread needed",
     "confirmed": "Edits",
     "deferred": "Deferred",
@@ -42,7 +42,9 @@
     "newChat": "New chat",
     "placeholder": "Ask Koharu to work on this project...",
     "providerChange": "This chat was last used with {{model}}. Sending shares its context with {{next}}.",
+    "readOnly": "Koharu couldn’t verify the saved task. This chat is read-only. You can start a new chat without losing this one.",
     "reasoning": "Reasoning",
+    "rebuilt": "Koharu recovered the task from saved conversation data.",
     "remaining": "Remaining",
     "repetition": "Paused after repeated tool calls returned the same result. Send a message to continue or change direction.",
     "result": "Result",
@@ -55,6 +57,7 @@
     "title": "Agent",
     "toolFailed": "{{tool}} failed",
     "toolInterrupted": "Interrupted {{tool}}",
+    "unreadable": "This part of the conversation couldn’t be read.",
     "used": "Used {{tool}}",
     "using": "Using {{tool}}",
     "working": "Working..."

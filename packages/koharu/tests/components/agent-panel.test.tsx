@@ -11,6 +11,7 @@ import { commands, type Entry, type Transcript } from '@koharu/ipc/protocol'
 function snapshot(entries: Entry[] = []): Transcript {
   return {
     session: 'open',
+    recovery: null,
     id: 'chat',
     model: 'old/local',
     live: [],
@@ -88,6 +89,25 @@ describe('Agent panel', () => {
     await act(() => restoreConversation(null))
     receiveAgent({ session: 'open', entry: sent, unsaved: null })
     expect(useConversation.getState().turns).toEqual([])
+  })
+
+  it('keeps readable content when the saved task is damaged and allows a separate chat', async () => {
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue({
+      ...snapshot([sent, partial, entry(3, { type: 'damaged' })]),
+      recovery: 'read_only',
+    })
+    vi.spyOn(commands, 'selectAgentChat').mockResolvedValue({
+      ...snapshot(),
+      id: 'fresh',
+      session: 'fresh',
+    })
+    await restoreConversation()
+    show()
+    expect(screen.getByText('An incomplete answer')).toBeInTheDocument()
+    expect(screen.getByRole('textbox')).toBeDisabled()
+    fireEvent.click(screen.getByRole('button', { name: 'New chat' }))
+    await waitFor(() => expect(screen.getByRole('textbox')).toBeEnabled())
+    expect(useConversation.getState().id).toBe('fresh')
   })
 
   it('shows revalidated ranges for the current chat and drops stale progress on New Chat', async () => {

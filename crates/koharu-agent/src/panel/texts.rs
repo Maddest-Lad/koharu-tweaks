@@ -194,9 +194,7 @@ impl Task {
                 if pending {
                     self.defer(&cursor.scene, page.id, row.layer, translations);
                 } else {
-                    self.guard
-                        .seen
-                        .insert(row.layer, Self::stamp(&cursor.scene, row.layer)?);
+                    self.saw(&cursor.scene, row.layer)?;
                 }
                 blocks.push(entry);
             }
@@ -249,7 +247,10 @@ pub(crate) fn chapter() -> (tempfile::TempDir, Session) {
         if n == 13 {
             continue;
         }
-        let layer = json!({"kind":"block","source":{"content":[{"insert":format!("原文{n}")}]},"translation":{"content":[{"insert":format!("Line {n}")}]}});
+        let layer = json!({
+            "kind":"block","source":{"content":[{"insert":format!("原文{n}")}]},
+            "translation":{"content":[{"insert":format!("Line {n}")}]}
+        });
         ops.push(json!({"op":"add_layer","page":page,"layer":layer,"index":0}));
         if n == 12 {
             for (index, layer) in [
@@ -385,7 +386,11 @@ mod tests {
         let next = first["next"].as_str().unwrap().to_owned();
         let page = session.project().pages().nth(1).unwrap().id;
         let layer = session.project().story(page).unwrap()[0];
-        session.apply(serde_json::from_value(json!({"label":"manual", "ops":[{"op":"set_text","layer":layer,"text":"Manual"}]})).unwrap()).unwrap();
+        let edit =
+            json!({"label":"manual", "ops":[{"op":"set_text","layer":layer,"text":"Manual"}]});
+        session
+            .apply(serde_json::from_value(edit).unwrap())
+            .unwrap();
         let rest = task
             .texts(
                 &session,

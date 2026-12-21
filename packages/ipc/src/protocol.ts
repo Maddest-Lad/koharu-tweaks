@@ -44,6 +44,7 @@ export type AgentEvent =
   | { type: 'completed'; answer: string }
   | { type: 'failed'; error: string }
   | { type: 'repetition' }
+  | { type: 'damaged' }
   | { type: 'stopped' }
 
 export type AgentUpdate = {
@@ -1207,6 +1208,8 @@ export type RecognizerConfig = {
   model?: Recognizer
 }
 
+export type Recovery = 'rebuilt' | 'read_only'
+
 /**  A pixel rectangle, for pixel writes and reads. */
 export type Rect = {
   x: number
@@ -1510,6 +1513,7 @@ export type Tool =
   | 'rotate'
 
 export type Transcript = {
+  recovery: Recovery | null
   session: string
   id: string
   model: string | null

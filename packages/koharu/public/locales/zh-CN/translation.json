@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "取消",
-    "cancelled": "已取消。",
+    "cancelled": "已暂停。你可以在这里继续。",
     "changed": "需重新读取",
     "confirmed": "修改",
     "deferred": "暂缓",
@@ -42,7 +42,9 @@
     "newChat": "新对话",
     "placeholder": "让 Koharu 处理此项目…",
     "providerChange": "此对话上次使用的是 {{model}}。发送后会将对话上下文分享给 {{next}}。",
+    "readOnly": "无法验证已保存的任务。此对话为只读状态，开始新对话后仍会保留。",
     "reasoning": "推理",
+    "rebuilt": "已从保存的对话中恢复任务。",
     "remaining": "剩余",
     "repetition": "多次调用工具都返回相同结果，已暂停。发送消息可继续或调整方向。",
     "result": "结果",
@@ -55,6 +57,7 @@
     "title": "智能体",
     "toolFailed": "{{tool}} 失败",
     "toolInterrupted": "已中断 {{tool}}",
+    "unreadable": "无法读取这部分对话。",
     "used": "已使用 {{tool}}",
     "using": "正在使用 {{tool}}",
     "working": "正在工作…"

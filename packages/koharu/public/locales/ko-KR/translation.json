@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "취소",
-    "cancelled": "취소되었습니다.",
+    "cancelled": "일시 중지됨. 여기서 계속할 수 있습니다.",
     "changed": "다시 읽기 필요",
     "confirmed": "수정",
     "deferred": "보류",
@@ -42,7 +42,9 @@
     "newChat": "새 채팅",
     "placeholder": "Koharu에게 이 프로젝트 작업 요청…",
     "providerChange": "이 채팅에서 마지막으로 사용한 모델은 {{model}}입니다. 전송하면 {{next}}에 대화 내용이 공유됩니다.",
+    "readOnly": "저장된 작업을 확인할 수 없어 이 채팅은 읽기 전용입니다. 기존 채팅을 유지한 채 새 채팅을 시작할 수 있습니다.",
     "reasoning": "추론",
+    "rebuilt": "저장된 대화에서 작업을 복원했습니다.",
     "remaining": "남은 페이지",
     "repetition": "도구 호출 결과가 반복되어 일시 중지했습니다. 메시지를 보내 계속하거나 방향을 바꾸세요.",
     "result": "결과",
@@ -55,6 +57,7 @@
     "title": "에이전트",
     "toolFailed": "{{tool}} 실패",
     "toolInterrupted": "{{tool}} 중단됨",
+    "unreadable": "대화의 이 부분을 읽을 수 없습니다.",
     "used": "{{tool}} 사용함",
     "using": "{{tool}} 사용 중",
     "working": "작업 중…"

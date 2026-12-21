@@ -12,11 +12,12 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use koharu_agent::{Event, Selection, Task};
 use koharu_llm::Context;
-use koharu_scene::{Session, Uuid};
+use koharu_scene::{Hash, PageChanges, Project, Session, Uuid};
 use parking_lot::Mutex;
 use rig_core::completion::{Message, Usage};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use specta::Type;
 
 use crate::commands::agent::Conversation;
@@ -41,6 +42,7 @@ pub enum AgentEvent {
         error: String,
     },
     Repetition,
+    Damaged,
     Stopped,
 }
 
@@ -70,6 +72,7 @@ pub struct ChatInfo {
 
 #[derive(Clone, Debug, Serialize, Type)]
 pub struct Transcript {
+    recovery: Option<Recovery>,
     session: String,
     id: String,
     model: Option<String>,
@@ -81,13 +84,13 @@ pub struct Transcript {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Key {
+struct Key {
     project: String,
     path: String,
 }
 
 impl Key {
-    pub fn of(session: &Session) -> Result<Self> {
+    fn of(session: &Session) -> Result<Self> {
         let path = session.path().canonicalize()?;
         Ok(Self {
             project: session.id().to_string(),
@@ -99,7 +102,34 @@ impl Key {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct Intent {
+    run: String,
+    call: u64,
+    tool: String,
+    pages: PageChanges,
+    expected: Hash,
+    receipt: Value,
+    task: Task,
+}
+
+/// An independently readable snapshot for the settled model context.
+/// The live task may already be further along in an interrupted request.
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    messages: Vec<Message>,
+    task: Task,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    Rebuilt,
+    ReadOnly,
+}
+
 pub(crate) struct Chat {
+    pub recovery: Option<Recovery>,
     pub session: String,
     id: String,
     key: Key,
@@ -177,6 +207,9 @@ impl History {
                     run TEXT NOT NULL, at INTEGER NOT NULL, sent INTEGER NOT NULL,
                     event BLOB NOT NULL, PRIMARY KEY(chat,seq)
                 );
+                CREATE TABLE IF NOT EXISTS intents(
+                    chat TEXT PRIMARY KEY REFERENCES chats(id),run TEXT NOT NULL,payload BLOB NOT NULL
+                );
                 CREATE UNIQUE INDEX IF NOT EXISTS requests ON entries(chat,run) WHERE sent=1;
                 CREATE INDEX IF NOT EXISTS turns ON entries(chat,sent,seq);
                 CREATE INDEX IF NOT EXISTS by_run ON entries(chat,run,seq);
@@ -207,6 +240,17 @@ impl History {
                         params![prompt, model, entry.at, write.chat],
                     )?;
                 }
+                if matches!(
+                    entry.event,
+                    AgentEvent::Event {
+                        event: Event::ToolFinished { .. }
+                    }
+                ) {
+                    tx.execute(
+                        "DELETE FROM intents WHERE chat=? AND run=?",
+                        params![write.chat, entry.run],
+                    )?;
+                }
                 if let Some(task) = &write.task {
                     tx.execute(
                         "UPDATE chats SET task=? WHERE id=?",
@@ -214,10 +258,21 @@ impl History {
                     )?;
                 }
                 if let Some((through, context)) = &write.context {
-                    let messages: Vec<_> = context.messages().iter().map(AsRef::as_ref).collect();
+                    let snapshot = Checkpoint {
+                        messages: context
+                            .messages()
+                            .iter()
+                            .map(|message| Message::clone(message))
+                            .collect(),
+                        task: write
+                            .task
+                            .as_ref()
+                            .context("settled turn has no task")?
+                            .clone(),
+                    };
                     tx.execute(
                         "UPDATE chats SET checkpoint=?,context=? WHERE id=?",
-                        params![through, serde_json::to_vec(&messages)?, write.chat],
+                        params![through, serde_json::to_vec(&snapshot)?, write.chat],
                     )?;
                 }
             }
@@ -225,6 +280,46 @@ impl History {
             db.pending.clear();
         }
         Ok(conn)
+    }
+
+    /// The caller holds the session and task locks. Do not acquire the chat
+    /// head here. A correction can already be recording its own request.
+    pub fn prepare(
+        &self,
+        chat: &Chat,
+        run: &str,
+        scene: &Project,
+        pages: &PageChanges,
+        task: &Task,
+        receipt: &Value,
+    ) -> Result<()> {
+        let mut db = self.db.lock();
+        let db = self.flush_db(&mut db)?;
+        let event: Vec<u8> = db.query_row(
+            "SELECT event FROM entries WHERE chat=? AND run=? ORDER BY seq DESC LIMIT 1",
+            params![chat.id, run],
+            |row| row.get(0),
+        )?;
+        let AgentEvent::Event {
+            event: Event::ToolStarted { call, tool, .. },
+        } = serde_json::from_slice(&event)?
+        else {
+            anyhow::bail!("no recorded dispatch for this edit")
+        };
+        let intent = Intent {
+            run: run.to_owned(),
+            call,
+            tool,
+            pages: pages.clone(),
+            expected: pages.fingerprint(scene)?,
+            receipt: receipt.clone(),
+            task: task.clone(),
+        };
+        db.execute(
+            "INSERT INTO intents(chat,run,payload) VALUES (?,?,?)",
+            params![chat.id, run, serde_json::to_vec(&intent)?],
+        )?;
+        Ok(())
     }
 
     pub fn flush(&self) -> Result<()> {
@@ -237,7 +332,8 @@ impl History {
 
     /// A new chat and its selection are one transaction. A failed decode,
     /// validation or write leaves the old selection untouched.
-    pub fn open(&self, key: Key, open: Open) -> Result<(Arc<Chat>, Transcript)> {
+    pub fn open(&self, session: &Session, open: Open) -> Result<(Arc<Chat>, Transcript)> {
+        let key = Key::of(session)?;
         // The same project may reopen while its last worker is winding down.
         // Keep its sequence and working context under the same owner.
         let mut closing = self.closing.lock();
@@ -293,29 +389,117 @@ impl History {
             "UPDATE chats SET active=1,path=? WHERE id=?",
             params![path, id],
         )?;
-        let (checkpoint, saved, seq): (i64, Option<Vec<u8>>, i64) = tx.query_row(
+        let (mut checkpoint, saved, mut seq): (i64, Option<Vec<u8>>, i64) = tx.query_row(
             "SELECT checkpoint,context,(SELECT coalesce(max(seq),0) FROM entries WHERE chat=?) FROM chats WHERE id=?",
             params![id, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        let mut recovery = None;
+        let mut context = Context::default();
+        let mut settled = None;
+        if let Some(saved) = saved {
+            match serde_json::from_slice::<Checkpoint>(&saved) {
+                Ok(saved) => {
+                    context.record([(saved.messages, Usage::default())]);
+                    settled = Some(saved.task);
+                }
+                Err(_) => {
+                    recovery = Some(Recovery::Rebuilt);
+                    checkpoint = 0;
+                }
+            }
+        }
         let task: Option<Vec<u8>> =
             tx.query_row("SELECT task FROM chats WHERE id=?", [&id], |row| row.get(0))?;
-        let task = task
+        let mut task = if let Some(state) = task
             .as_deref()
-            .map(serde_json::from_slice::<Task>)
-            .transpose()?
-            .unwrap_or_default();
-        let mut context = Context::default();
-        if let Some(saved) = saved {
-            let messages: Vec<Message> = serde_json::from_slice(&saved)?;
-            context.record([(messages, Usage::default())]);
+            .and_then(|v| serde_json::from_slice::<Task>(v).ok())
+        {
+            state
+        } else if seq == 0 && task.is_none() {
+            Task::default()
+        } else {
+            let newer: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE chat=? AND sent=1 AND seq>?)",
+                params![id, checkpoint],
+                |row| row.get(0),
+            )?;
+            recovery = Some(if !newer && settled.is_some() {
+                Recovery::Rebuilt
+            } else {
+                Recovery::ReadOnly
+            });
+            settled.unwrap_or_default()
+        };
+        // A crash may have committed the project but not its chat receipt.
+        // Compare the exact pages of this edit. Never execute saved arguments.
+        let proposal: Option<Vec<u8>> = tx
+            .query_row("SELECT payload FROM intents WHERE chat=?", [&id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if let Some(proposal) = proposal {
+            if let Ok(intent) = serde_json::from_slice::<Intent>(&proposal) {
+                let matches = intent.pages.fingerprint(&session.project())? == intent.expected;
+                let (result, error) = if matches {
+                    task = intent.task;
+                    let mut result = intent.receipt;
+                    result["verified_on_reopen"] = true.into();
+                    (Some(result), None)
+                } else {
+                    let error = "Unconfirmed after restart. The current project differs. \
+                                 Reread the affected targets. Never replay this operation.";
+                    (None, Some(error.to_owned()))
+                };
+                let receipt = AgentEvent::Event {
+                    event: Event::ToolFinished {
+                        tool: intent.tool,
+                        call: intent.call,
+                        result,
+                        error,
+                    },
+                };
+                seq += 1;
+                tx.execute(
+                    "INSERT INTO entries(chat,seq,run,at,sent,event) VALUES(?,?,?,?,0,?)",
+                    params![id, seq, intent.run, now(), serde_json::to_vec(&receipt)?],
+                )?;
+                if matches {
+                    tx.execute(
+                        "UPDATE chats SET task=? WHERE id=?",
+                        params![serde_json::to_vec(&task)?, id],
+                    )?;
+                }
+                tx.execute("DELETE FROM intents WHERE chat=?", [&id])?;
+            } else {
+                recovery = Some(Recovery::ReadOnly);
+            }
         }
-        // A process can stop between any two events. Recover only requests
-        // newer than the checkpoint. Nothing in this path runs a tool.
         if seq > checkpoint {
             let unfinished = entries(&tx, &id, checkpoint, None)?;
+            if unfinished
+                .iter()
+                .any(|item| matches!(item.event, AgentEvent::Damaged))
+            {
+                recovery = Some(Recovery::ReadOnly);
+            }
             recover(&mut context, &unfinished);
         }
+        // The compactable context may have dropped the initial assignment
+        // or a recent correction. Fetch just those user messages.
+        let mut requests = tx.prepare(
+            "SELECT event FROM entries WHERE chat=?1 AND sent=1 AND
+            (seq=(SELECT min(seq) FROM entries WHERE chat=?1 AND sent=1)
+            OR seq IN (SELECT seq FROM entries WHERE chat=?1 AND sent=1 ORDER BY seq DESC LIMIT 8))
+            ORDER BY seq",
+        )?;
+        for event in requests.query_map([&id], |row| row.get::<_, Vec<u8>>(0))? {
+            if let Ok(AgentEvent::Sent { prompt, .. }) = serde_json::from_slice(&event?) {
+                task.instruction(&prompt);
+            }
+        }
+        drop(requests);
         let chat = Arc::new(Chat {
+            recovery,
             session: Uuid::now_v7().to_string(),
             key,
             id,
@@ -369,7 +553,13 @@ impl History {
             AgentEvent::Event {
                 event: Event::Text { .. } | Event::Reasoning { .. } | Event::ToolInput { .. },
             } => None,
-            _ => Some(chat.task.lock().clone()),
+            _ => {
+                let mut task = chat.task.lock();
+                if let AgentEvent::Sent { prompt, .. } = &entry.event {
+                    task.instruction(prompt);
+                }
+                Some(task.clone())
+            }
         };
         let mut db = self.db.lock();
         db.pending.push_back(Write {
@@ -410,7 +600,12 @@ fn entries(db: &Connection, id: &str, after: i64, before: Option<i64>) -> Result
             seq: row.get(0)?,
             run: row.get(1)?,
             at: row.get(2)?,
-            event: serde_json::from_slice(row.get_ref(3)?.as_blob()?)?,
+            event: row
+                .get_ref(3)?
+                .as_blob()
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                .unwrap_or(AgentEvent::Damaged),
         });
     }
     Ok(entries)
@@ -424,7 +619,10 @@ fn transcript(
 ) -> Result<Transcript> {
     let id = &chat.id;
     let model = db.query_row("SELECT model FROM chats WHERE id=?", [id], |row| row.get(0))?;
-    let mut statement = db.prepare("SELECT id,title,path FROM chats WHERE project=? AND (id=? OR title IS NOT NULL) ORDER BY updated DESC,id DESC")?;
+    let mut statement = db.prepare(
+        "SELECT id,title,path FROM chats WHERE project=? AND (id=? OR title IS NOT NULL)
+         ORDER BY updated DESC,id DESC",
+    )?;
     let mut rows = statement.query(params![chat.key.project, id])?;
     let mut chats = Vec::new();
     while let Some(row) = rows.next()? {
@@ -448,6 +646,7 @@ fn transcript(
     ).optional()?;
     Ok(Transcript {
         session: chat.session.clone(),
+        recovery: chat.recovery,
         id: id.clone(),
         model,
         chats,
@@ -468,10 +667,17 @@ fn recover(context: &mut Context, entries: &[Entry]) {
         };
         turns.push(Message::user(prompt.clone()));
         let mut text = String::new();
+        let mut completed = None;
         let mut pending = BTreeMap::new();
         let mut receipts = String::new();
         for entry in entries.iter().filter(|e| e.run == sent.run) {
             match &entry.event {
+                AgentEvent::Completed { answer } => completed = Some(answer),
+                AgentEvent::Event {
+                    event: Event::Revisited { blocks },
+                } => {
+                    receipts.push_str(&format!("\nRevisited blocks: {blocks}"));
+                }
                 AgentEvent::Event {
                     event: Event::Text { delta },
                 } => text.push_str(delta),
@@ -497,7 +703,12 @@ fn recover(context: &mut Context, entries: &[Entry]) {
                     pending.remove(call);
                     if let Some(error) = error {
                         receipts.push_str(&format!("\n{tool} failed: {error}"));
-                    } else if let Some(value) = result {
+                    } else if let Some(value) = result
+                        && !matches!(
+                            tool.as_str(),
+                            "get_texts" | "get_page" | "get_project" | "get_layer" | "view"
+                        )
+                    {
                         receipts.push_str(&format!("\n{tool} returned {value}"));
                     }
                 }
@@ -509,9 +720,13 @@ fn recover(context: &mut Context, entries: &[Entry]) {
                 "\nUnconfirmed {tool} {args}. Check current state. Never repeat automatically."
             ));
         }
-        turns.push(Message::assistant(format!(
-            "[Interrupted on close. Recheck the project before continuing.]\n{text}{receipts}"
-        )));
+        if let Some(answer) = completed {
+            turns.push(Message::assistant(format!("{answer}{receipts}")));
+        } else {
+            turns.push(Message::assistant(format!(
+                "[Interrupted on close. Recheck the project before continuing.]\n{text}{receipts}"
+            )));
+        }
     }
     if !turns.is_empty() {
         context.record([(turns, Usage::default())]);
@@ -537,16 +752,361 @@ mod tests {
         sent.entry.seq
     }
 
+    fn chapter(path: &Path, count: usize) -> Session {
+        use serde_json::json;
+        let mut session = Session::create(path, Default::default()).unwrap();
+        let mut ops = Vec::new();
+        for n in 1..=count {
+            let page = format!("$p{n}");
+            ops.push(
+                json!({"op":"add_page","id":page,"index":n-1,"size":{"width":100,"height":100}}),
+            );
+            ops.push(json!({
+                "op":"add_layer","page":page,"index":0,
+                "layer":{"kind":"block","source":{"content":[{"insert":format!("Line {n}")}]}}
+            }));
+        }
+        session
+            .apply(serde_json::from_value(json!({"label":"chapter","ops":ops})).unwrap())
+            .unwrap();
+        session
+    }
+
+    #[tokio::test]
+    async fn review_resumes_after_reopening_the_file_with_a_different_model() {
+        use koharu_agent::{Agent, Tools};
+        use koharu_pipeline::{Pipeline, PipelineConfig};
+        use koharu_renderer::Renderer;
+        use rig_core::test_utils::{
+            MockCompletionModel, MockStreamEvent as Stream, sent_documents,
+        };
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter.khr");
+        let db = dir.path().join("agent.sqlite3");
+        let pipeline = Pipeline::new(PipelineConfig::default());
+        let (chat_id, entries) = {
+            let history = Arc::new(History::new(db.clone()));
+            let session = chapter(&file, 60);
+            let (chat, _) = history.open(&session, Open::Current).unwrap();
+            chat.task
+                .lock()
+                .begin(&session.project(), Selection::default())
+                .unwrap();
+            let sent = send(&history, &chat, "Review the chapter");
+            let tools = Tools::new(
+                Arc::new(Mutex::new(session)),
+                pipeline.clone(),
+                Renderer::new(),
+            )
+            .for_chat(chat.task.clone())
+            .journal({
+                let history = history.clone();
+                let chat = chat.clone();
+                move |scene, pages, task, value| {
+                    history.prepare(&chat, "Review the chapter", scene, pages, task, value)
+                }
+            });
+            let ops: Vec<_> = (1..=5)
+                .map(|n| {
+                    json!({
+                        "op":"set_text","layer":format!("b{n}"),"text":format!("Revised {n}")
+                    })
+                })
+                .collect();
+            let model = MockCompletionModel::from_stream_turns([
+                vec![
+                    Stream::tool_call("1", "get_texts", json!({})),
+                    Stream::final_response_with_default_usage(),
+                ],
+                vec![
+                    Stream::tool_call("2", "edit", json!({"label":"first five","ops":ops})),
+                    Stream::final_response_with_default_usage(),
+                ],
+                vec![
+                    Stream::tool_call("3", "mark_reviewed", json!({"reviewed":[[1,15]]})),
+                    Stream::final_response_with_default_usage(),
+                ],
+            ]);
+            let mut agent = Agent::new(
+                tools.clone(),
+                Tools::panel_toolset(),
+                model.erase(),
+                Context::default(),
+            );
+            let stop = CancellationToken::new();
+            let result = agent
+                .run("Review the chapter", stop.clone(), {
+                    let history = history.clone();
+                    let chat = chat.clone();
+                    move |event| {
+                        if matches!(&event, Event::ToolFinished {
+                        tool, result: Some(_), error: None, ..
+                    } if tool == "mark_reviewed")
+                        {
+                            stop.cancel();
+                        }
+                        let update = history.record(
+                            &chat,
+                            "Review the chapter",
+                            AgentEvent::Event { event },
+                            None,
+                        );
+                        assert!(update.unsaved.is_none());
+                    }
+                })
+                .await;
+            assert!(result.is_err());
+            let end = history.record(
+                &chat,
+                "Review the chapter",
+                AgentEvent::Stopped,
+                Some((sent, agent.context().clone())),
+            );
+            assert!(end.unsaved.is_none());
+            assert_eq!(tools.session().lock().history().current, 2);
+            (chat.id.clone(), end.entry.seq)
+        };
+        let history = History::new(db);
+        let session = Session::open(&file, Default::default()).unwrap();
+        let (chat, snapshot) = history.open(&session, Open::Current).unwrap();
+        assert_eq!(chat_id, snapshot.id);
+        assert_eq!(entries, snapshot.entries.len() as i64);
+        assert!(snapshot.live.is_empty());
+        assert!(snapshot.recovery.is_none());
+        chat.task
+            .lock()
+            .begin(&session.project(), Selection::default())
+            .unwrap();
+        let scene = session.project();
+        let id = scene.story(scene.pages().nth(7).unwrap().id).unwrap()[0];
+        let tools = Tools::new(Arc::new(Mutex::new(session)), pipeline, Renderer::new())
+            .for_chat(chat.task.clone());
+        let model = MockCompletionModel::from_stream_turns([vec![
+            Stream::text("Continuing."),
+            Stream::final_response_with_default_usage(),
+        ]]);
+        let mut agent = Agent::new(
+            tools.clone(),
+            Tools::panel_toolset(),
+            model.clone().erase(),
+            chat.work.lock().await.context.clone(),
+        );
+        agent
+            .run("continue", CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let document = sent_documents(&model.requests()[0]);
+        let project: Value = serde_json::from_str(&document[0].1).unwrap();
+        let status = &project["task"]["progress"];
+        assert_eq!(status["reviewed"], json!([[1, 15]]));
+        assert_eq!(status["remaining"], json!([[16, 60]]));
+        assert_eq!(status["confirmed"].as_array().unwrap().len(), 5);
+        assert_eq!(tools.session().lock().history().current, 0);
+        assert!(format!("{:?}", model.requests()[0].chat_history).contains("Review the chapter"));
+        let edit =
+            json!({"label":"manual","ops":[{"op":"set_text","layer":id,"text":"Correction"}]});
+        tools
+            .session()
+            .lock()
+            .apply(serde_json::from_value(edit).unwrap())
+            .unwrap();
+        assert_eq!(
+            tools.context().unwrap()["task"]["progress"]["remaining"],
+            json!([[8, 8], [16, 60]])
+        );
+        let (second, _) = history.open(&tools.session().lock(), Open::New).unwrap();
+        assert!(
+            tools
+                .clone()
+                .for_chat(second.task.clone())
+                .review_progress()
+                .unwrap()
+                .is_none()
+        );
+        let (_, previous) = history
+            .open(&tools.session().lock(), Open::Select(chat_id))
+            .unwrap();
+        assert_eq!(previous.entries.len() as i64, entries);
+    }
+
+    #[tokio::test]
+    async fn a_crash_between_project_and_receipt_checks_the_project_without_replay() {
+        use koharu_agent::Tools;
+        use koharu_pipeline::{Pipeline, PipelineConfig};
+        use koharu_renderer::Renderer;
+        use serde_json::json;
+        for mode in ["applied", "manual", "before_commit", "full"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("project.khr");
+            let db = dir.path().join("history.sqlite");
+            {
+                let history = Arc::new(History::new(db.clone()));
+                let session = chapter(&file, 1);
+                let scene = session.project();
+                let id = scene.story(scene.pages().next().unwrap().id).unwrap()[0];
+                let (chat, _) = history.open(&session, Open::Current).unwrap();
+                chat.task
+                    .lock()
+                    .begin(&scene, Selection::default())
+                    .unwrap();
+                send(&history, &chat, "edit");
+                let tools = Tools::new(
+                    Arc::new(Mutex::new(session)),
+                    Pipeline::new(PipelineConfig::default()),
+                    Renderer::new(),
+                )
+                .for_chat(chat.task.clone())
+                .journal({
+                    let history = history.clone();
+                    let chat = chat.clone();
+                    move |scene, pages, task, value| {
+                        history.prepare(&chat, "edit", scene, pages, task, value)?;
+                        // The journal committed but the project transaction
+                        // did not survive the interruption.
+                        ensure!(mode != "before_commit", "interrupted");
+                        Ok(())
+                    }
+                });
+                Tools::panel_toolset()
+                    .execute("get_texts", "{}", &mut tools.tool_context())
+                    .await
+                    .into_result()
+                    .unwrap();
+                let args =
+                    json!({"label":"fix","ops":[{"op":"set_text","layer":"b1","text":"Revised"}]});
+                history.record(
+                    &chat,
+                    "edit",
+                    AgentEvent::Event {
+                        event: Event::ToolStarted {
+                            call: 3,
+                            tool: "edit".into(),
+                            arguments: args,
+                        },
+                    },
+                    None,
+                );
+                let change = |text| {
+                    serde_json::from_value(
+                        json!({"label":"fix","ops":[{"op":"set_text","layer":id,"text":text}]}),
+                    )
+                    .unwrap()
+                };
+                if mode == "full" {
+                    history.db.lock().connection.as_ref().unwrap().execute_batch(
+                        "CREATE TRIGGER refuse BEFORE INSERT ON intents BEGIN SELECT RAISE(ABORT, 'full'); END;"
+                    ).unwrap();
+                    assert!(
+                        tools
+                            .apply(&mut tools.session().lock(), change("Revised"))
+                            .is_err()
+                    );
+                    assert_eq!(tools.session().lock().history().current, 1);
+                    continue;
+                }
+                let applied = tools.apply(&mut tools.session().lock(), change("Revised"));
+                if mode == "before_commit" {
+                    assert!(applied.is_err());
+                    assert_eq!(tools.session().lock().history().current, 1);
+                } else {
+                    applied.unwrap();
+                }
+                if mode == "manual" {
+                    tools.session().lock().apply(change("Manual")).unwrap();
+                }
+                // Deliberately no ToolFinished. The next process has no undo stack.
+            }
+            let history = History::new(db);
+            let session = Session::open(&file, Default::default()).unwrap();
+            let (chat, restored) = history.open(&session, Open::Current).unwrap();
+            assert_eq!(restored.entries.len(), 3);
+            let AgentEvent::Event {
+                event:
+                    Event::ToolFinished {
+                        call: 3,
+                        result,
+                        error,
+                        ..
+                    },
+            } = &restored.entries[2].event
+            else {
+                panic!("missing receipt")
+            };
+            assert_eq!(error.is_none(), mode == "applied");
+            if mode == "applied" {
+                assert_eq!(result.as_ref().unwrap()["verified_on_reopen"], true);
+            }
+            assert_eq!(session.history().current, 0);
+            let context = format!("{:?}", chat.work.lock().await.context.messages());
+            assert!(context.contains(if mode == "applied" {
+                "verified_on_reopen"
+            } else {
+                "Unconfirmed"
+            }));
+            assert_eq!(
+                history
+                    .open(&session, Open::Current)
+                    .unwrap()
+                    .1
+                    .entries
+                    .len(),
+                3
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_damage_never_replaces_a_transcript_with_an_empty_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = chapter(&dir.path().join("chapter.khr"), 1);
+        let history = History::new(dir.path().join("chat.sqlite"));
+        let (chat, _) = history.open(&session, Open::Current).unwrap();
+        let sent = send(&history, &chat, "check names");
+        let mut context = Context::default();
+        context.record([(
+            vec![Message::user("check names"), Message::assistant("Reviewed")],
+            Usage::default(),
+        )]);
+        history.record(
+            &chat,
+            "check names",
+            AgentEvent::Completed {
+                answer: "Reviewed".into(),
+            },
+            Some((sent, context)),
+        );
+        let damage = |sql| {
+            history
+                .db
+                .lock()
+                .connection
+                .as_ref()
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap()
+        };
+        damage("UPDATE chats SET task=x'00'");
+        let (rebuilt, saved) = history.open(&session, Open::Current).unwrap();
+        assert_eq!(saved.recovery, Some(Recovery::Rebuilt));
+        assert_eq!(saved.entries.len(), 2);
+        assert!(format!("{:?}", rebuilt.work.lock().await.context.messages()).contains("Reviewed"));
+        damage("UPDATE chats SET context=x'00'");
+        let (limited, saved) = history.open(&session, Open::Current).unwrap();
+        assert_eq!(saved.recovery, Some(Recovery::ReadOnly));
+        assert_eq!(saved.entries.len(), 2);
+        assert_eq!(saved.id, chat.id);
+        assert!(format!("{:?}", limited.work.lock().await.context.messages()).contains("Reviewed"));
+    }
+
     #[tokio::test]
     async fn reopen_offline_after_an_abrupt_exit_keeps_the_stream_and_confirmed_work() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chat.sqlite");
-        let key = Key {
-            project: "abc".into(),
-            path: "chapter.khr".into(),
-        };
+        let session = Session::create(dir.path().join("chapter.khr"), Default::default()).unwrap();
         let history = History::new(path.clone());
-        let (chat, _) = history.open(key.clone(), Open::Current).unwrap();
+        let (chat, _) = history.open(&session, Open::Current).unwrap();
         let first = send(&history, &chat, "early instruction");
         let mut compacted = Context::default();
         compacted.record([(vec![Message::user("Earlier summary")], Usage::default())]);
@@ -582,7 +1142,7 @@ mod tests {
         }
         drop(history);
         let history = History::new(path);
-        let (reopened, snapshot) = history.open(key.clone(), Open::Current).unwrap();
+        let (reopened, snapshot) = history.open(&session, Open::Current).unwrap();
         assert_eq!(snapshot.id, chat.id);
         assert!(snapshot.live.is_empty());
         assert_eq!(snapshot.entries.len(), 7);
@@ -593,10 +1153,12 @@ mod tests {
         for text in ["Earlier summary", "partial reply", "b1"] {
             assert_eq!(working.matches(text).count(), 1, "{working}");
         }
-        let (new, fresh) = history.open(key.clone(), Open::New).unwrap();
+        let (new, fresh) = history.open(&session, Open::New).unwrap();
         assert!(fresh.entries.is_empty());
         assert_ne!(new.id, chat.id);
-        let (_, previous) = history.open(key, Open::Select(chat.id.clone())).unwrap();
+        let (_, previous) = history
+            .open(&session, Open::Select(chat.id.clone()))
+            .unwrap();
         assert_eq!(previous.entries.len(), 7);
     }
 
@@ -605,49 +1167,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("a.khr");
         let moved = dir.path().join("b.khr");
-        std::fs::write(&original, []).unwrap();
-        let key = |path: &Path| Key {
-            project: "same".into(),
-            path: path.to_string_lossy().into_owned(),
-        };
+        let first = Session::create(&original, Default::default()).unwrap();
         let history = History::new(dir.path().join("chat.sqlite"));
-        let (chat, _) = history.open(key(&original), Open::Current).unwrap();
+        let (chat, _) = history.open(&first, Open::Current).unwrap();
         send(&history, &chat, "instruction");
-        let (_, copy) = history.open(key(&moved), Open::Current).unwrap();
+        drop(first);
+        std::fs::copy(&original, &moved).unwrap();
+        let copy_session = Session::open(&moved, Default::default()).unwrap();
+        let (_, copy) = history.open(&copy_session, Open::Current).unwrap();
         assert!(copy.entries.is_empty());
         assert!(
             history
-                .open(key(&moved), Open::Select(chat.id.clone()))
+                .open(&copy_session, Open::Select(chat.id.clone()))
                 .is_err()
         );
         let id = chat.id.clone();
         drop(chat);
-        std::fs::rename(&original, &moved).unwrap();
-        let (_, snapshot) = history.open(key(&moved), Open::Current).unwrap();
+        drop(copy_session);
+        let relocated = dir.path().join("relocated.khr");
+        std::fs::rename(&original, &relocated).unwrap();
+        let reopened = Session::open(&relocated, Default::default()).unwrap();
+        let (_, snapshot) = history.open(&reopened, Open::Current).unwrap();
         assert!(
             snapshot
                 .chats
                 .iter()
                 .any(|info| info.moved.is_some() && info.id == id)
         );
-        let (_, restored) = history.open(key(&moved), Open::Select(id.clone())).unwrap();
+        let (_, restored) = history.open(&reopened, Open::Select(id.clone())).unwrap();
         assert_eq!(restored.entries.len(), 1);
         history.db.lock().connection.as_ref().unwrap().execute_batch(
             "CREATE TRIGGER refuse BEFORE INSERT ON chats BEGIN SELECT RAISE(ABORT, 'full'); END;"
         ).unwrap();
-        assert!(history.open(key(&moved), Open::New).is_err());
-        assert_eq!(history.open(key(&moved), Open::Current).unwrap().1.id, id);
+        assert!(history.open(&reopened, Open::New).is_err());
+        assert_eq!(history.open(&reopened, Open::Current).unwrap().1.id, id);
     }
 
     #[test]
     fn pagination_keeps_delayed_receipts_with_their_request_and_retries_storage() {
         let dir = tempfile::tempdir().unwrap();
         let history = History::new(dir.path().join("chat.sqlite"));
-        let key = Key {
-            project: "abc".into(),
-            path: "chapter.khr".into(),
-        };
-        let (chat, _) = history.open(key, Open::Current).unwrap();
+        let session = Session::create(dir.path().join("chapter.khr"), Default::default()).unwrap();
+        let (chat, _) = history.open(&session, Open::Current).unwrap();
         for turn in 0..=PAGE {
             send(&history, &chat, &turn.to_string());
         }

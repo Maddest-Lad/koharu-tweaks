@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "Annuler",
-    "cancelled": "Annulé.",
+    "cancelled": "En pause. Vous pouvez continuer ici.",
     "changed": "À relire",
     "confirmed": "Modifications",
     "deferred": "En attente",
@@ -42,7 +42,9 @@
     "newChat": "Nouvelle discussion",
     "placeholder": "Demandez à Koharu de travailler sur ce projet…",
     "providerChange": "Le dernier modèle utilisé était {{model}}. L’envoi partagera le contexte avec {{next}}.",
+    "readOnly": "Koharu n’a pas pu vérifier la tâche enregistrée. Cette discussion est en lecture seule. Vous pouvez en créer une autre sans la perdre.",
     "reasoning": "Raisonnement",
+    "rebuilt": "Koharu a récupéré la tâche à partir de la conversation enregistrée.",
     "remaining": "Restantes",
     "repetition": "Mise en pause après plusieurs appels d’outils au résultat identique. Envoyez un message pour continuer ou changer de direction.",
     "result": "Résultat",
@@ -55,6 +57,7 @@
     "title": "Agent",
     "toolFailed": "Échec de {{tool}}",
     "toolInterrupted": "Interruption de {{tool}}",
+    "unreadable": "Impossible de lire cette partie de la conversation.",
     "used": "A utilisé {{tool}}",
     "using": "Utilise {{tool}}",
     "working": "Travail en cours…"

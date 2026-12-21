@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context as _, Result, ensure};
 use koharu_pipeline::Translations;
-use koharu_scene::{Edit, Hash, Layer, LayerId, Op, PageId, Project, Query, Ref};
+use koharu_scene::{Content, Edit, Hash, Layer, LayerId, Op, PageId, Project, Query, Ref};
 use rig_core::{
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolExecutionError},
@@ -41,7 +41,7 @@ pub(super) struct Guard {
 }
 
 #[derive(Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Focus {
     Selection,
     Page,
@@ -195,6 +195,7 @@ impl Task {
         }
         self.guard.anchor = Some(selection.clone());
         self.deferred.retain(|id, _| scope.contains(scene, *id));
+        self.problems.retain(|id, _| scope.contains(scene, *id));
         self.cursor = None;
         self.guard.scope = scope;
         Ok(())
@@ -253,10 +254,25 @@ impl Task {
         Ok(Hash::of(&serde_json::to_vec(&(page.id, ancestors, layer))?))
     }
 
-    pub(super) fn read_tree(&mut self, scene: &Project, layer: &Layer) -> Result<()> {
-        self.guard
-            .seen
-            .insert(layer.id, Self::stamp(scene, layer.id)?);
+    pub(super) fn saw(&mut self, scene: &Project, id: LayerId) -> Result<()> {
+        let stamp = Self::stamp(scene, id)?;
+        // A failed translation stays unresolved until the Agent has actually
+        // reread a replacement, including one supplied by the editor.
+        if self.guard.seen.insert(id, stamp) != Some(stamp)
+            && self.problems.contains_key(&id)
+            && let Content::Block(block) = &scene.layer(id)?.content
+            && block
+                .translation
+                .as_ref()
+                .is_some_and(|text| !text.content.text().is_empty())
+        {
+            self.problems.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn read_tree(&mut self, scene: &Project, layer: &Layer) -> Result<()> {
+        self.saw(scene, layer.id)?;
         for child in &layer.children {
             self.read_tree(scene, child)?;
         }
@@ -369,11 +385,10 @@ impl Task {
                         }
                     }
                 }
-                Op::UpdateMeta { .. } => ensure!(
+                Op::UpdateMeta { .. } | Op::AddPage { .. } | Op::AddFile { .. } => ensure!(
                     scope.layers.is_empty() && scope.pages.is_empty(),
-                    "out_of_scope project metadata"
+                    "out_of_scope project change"
                 ),
-                Op::AddPage { .. } | Op::AddFile { .. } => (),
             }
         }
         let mut stale = Vec::new();

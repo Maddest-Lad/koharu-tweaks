@@ -23,7 +23,7 @@
   },
   "agent": {
     "cancel": "Hủy",
-    "cancelled": "Đã hủy.",
+    "cancelled": "Đã tạm dừng. Bạn có thể tiếp tục tại đây.",
     "changed": "Cần đọc lại",
     "confirmed": "Đã sửa",
     "deferred": "Tạm hoãn",
@@ -42,7 +42,9 @@
     "newChat": "Cuộc trò chuyện mới",
     "placeholder": "Yêu cầu Koharu hỗ trợ dự án này…",
     "providerChange": "Lần trước cuộc trò chuyện này dùng {{model}}. Khi bạn gửi, ngữ cảnh sẽ được chia sẻ với {{next}}.",
+    "readOnly": "Koharu không thể xác minh tác vụ đã lưu. Cuộc trò chuyện này ở chế độ chỉ đọc. Bạn có thể mở cuộc trò chuyện mới mà vẫn giữ cuộc trò chuyện này.",
     "reasoning": "Suy luận",
+    "rebuilt": "Koharu đã khôi phục tác vụ từ cuộc trò chuyện đã lưu.",
     "remaining": "Còn lại",
     "repetition": "Đã tạm dừng vì các lần gọi công cụ lặp lại cùng một kết quả. Gửi tin nhắn để tiếp tục hoặc đổi hướng.",
     "result": "Kết quả",
@@ -55,6 +57,7 @@
     "title": "Trợ lý",
     "toolFailed": "{{tool}} gặp lỗi",
     "toolInterrupted": "Đã ngắt {{tool}}",
+    "unreadable": "Không đọc được phần này của cuộc trò chuyện.",
     "used": "Đã dùng {{tool}}",
     "using": "Đang dùng {{tool}}",
     "working": "Đang thực hiện…"

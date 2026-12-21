@@ -21,7 +21,7 @@ use super::{Result, export::Export, import::Import};
 use crate::{
     app::App,
     events,
-    history::{AgentEvent, Key, Open, Transcript},
+    history::{AgentEvent, Open, Recovery, Transcript},
 };
 
 pub(crate) fn mcp_toolset() -> ToolSet {
@@ -69,8 +69,7 @@ pub fn get_agent_history(
     if session.is_some() {
         return Ok(None);
     }
-    let key = Key::of(&project.session.lock())?;
-    let (chat, snapshot) = app.history.open(key, Open::Current)?;
+    let (chat, snapshot) = app.history.open(&project.session.lock(), Open::Current)?;
     project.chat = Some(chat);
     Ok(Some(snapshot))
 }
@@ -110,8 +109,9 @@ pub fn select_agent_chat(
         .as_ref()
         .filter(|chat| chat.session == session && project.run.is_none())
         .context("the chat changed or is still working")?;
-    let key = Key::of(&project.session.lock())?;
-    let (chat, snapshot) = app.history.open(key, id.map_or(Open::New, Open::Select))?;
+    let (chat, snapshot) = app
+        .history
+        .open(&project.session.lock(), id.map_or(Open::New, Open::Select))?;
     project.chat = Some(chat);
     Ok(snapshot)
 }
@@ -133,6 +133,9 @@ pub async fn run_agent(
         .filter(|chat| chat.session == session)
         .cloned()
         .context("the chat changed")?;
+    if chat.recovery == Some(Recovery::ReadOnly) {
+        return Err(anyhow::anyhow!("this chat could only be restored for reading").into());
+    }
     // Stop accepting work from the old generation immediately. Its tool
     // receipts and context must settle before even a rapid second correction.
     let previous = project.run.take().map(|active| {
@@ -140,6 +143,12 @@ pub async fn run_agent(
         active.task
     });
     let id = Uuid::now_v7().to_string();
+    // The initial selection and handle table must already survive a crash
+    // before connection. A correction waits for the previous edit to settle.
+    let assignment = previous.is_none().then(|| {
+        let scene = project.session.lock().project();
+        chat.task.lock().begin(&scene, selection.clone())
+    });
     let sent = app.history.record(
         &chat,
         &id,
@@ -153,7 +162,17 @@ pub async fn run_agent(
     let through = sent.entry.seq;
     let saved = sent.unsaved.is_none();
     app.emit(events::AGENT, sent);
-    let tools = app.tools(project).for_chat(chat.task.clone());
+    let journal = Arc::clone(&app);
+    let target = chat.clone();
+    let dispatch = id.clone();
+    let tools =
+        app.tools(project)
+            .for_chat(chat.task.clone())
+            .journal(move |scene, pages, task, value| {
+                journal
+                    .history
+                    .prepare(&target, &dispatch, scene, pages, task, value)
+            });
     let stop = CancellationToken::new();
     let cancel = stop.clone();
     let span = tracing::info_span!("agent run", sentry.op = "agent.run", id);
@@ -166,8 +185,10 @@ pub async fn run_agent(
             }
             let mut work = chat.work.lock().await;
             let result = async {
-                let scene = tools.session().lock().project();
-                let assignment = chat.task.lock().begin(&scene, selection);
+                let assignment = assignment.unwrap_or_else(|| {
+                    let scene = tools.session().lock().project();
+                    chat.task.lock().begin(&scene, selection)
+                });
                 let connected = async {
                     assignment?;
                     ensure!(saved, "the prompt couldn't be saved");
