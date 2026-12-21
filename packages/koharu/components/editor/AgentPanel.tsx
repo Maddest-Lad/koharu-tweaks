@@ -417,6 +417,9 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
           {turn.error || t('agent.failed')}
         </p>
       )}
+      {turn.state === 'repetition' && (
+        <p className='text-[11px] leading-4 text-muted-foreground'>{t('agent.repetition')}</p>
+      )}
       {turn.state === 'cancelled' && (
         <p className='text-[11px] text-muted-foreground'>{t('agent.cancelled')}</p>
       )}

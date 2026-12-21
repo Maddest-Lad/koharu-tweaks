@@ -32,7 +32,7 @@ export type Turn =
       id: string
       role: 'assistant'
       parts: Part[]
-      state: 'running' | 'done' | 'failed' | 'cancelled'
+      state: 'running' | 'done' | 'failed' | 'cancelled' | 'repetition'
       error?: string
     }
 
@@ -168,6 +168,7 @@ function append(turns: Turn[], { event, run, at }: Entry): Turn[] {
         parts.push({ type: 'text', text: event.answer })
       return { ...turn, parts, state: 'done' }
     }
+    if (event.type === 'repetition') return { ...turn, parts, state: 'repetition' }
     return event.type === 'stopped'
       ? { ...turn, parts, state: 'cancelled' }
       : { ...turn, parts, state: 'failed', error: event.error }

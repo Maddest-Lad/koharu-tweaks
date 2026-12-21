@@ -212,6 +212,7 @@ pub async fn run_agent(
             let end = match result {
                 Ok(answer) => AgentEvent::Completed { answer },
                 Err(_) if stop.is_cancelled() => AgentEvent::Stopped,
+                Err(error) if error.is::<koharu_agent::RepeatedCalls>() => AgentEvent::Repetition,
                 Err(error) => AgentEvent::Failed {
                     error: format!("{error:#}"),
                 },

@@ -38,6 +38,7 @@
     "placeholder": "让 Koharu 帮侬处理箇个项目…",
     "providerChange": "上趟用个模型是 {{model}}。发送后会搭 {{next}} 分享对话上下文。",
     "reasoning": "推理",
+    "repetition": "工具调用几趟侪是一样个结果，已经暂停。发条消息好继续或者换个方向。",
     "result": "结果",
     "retry": "再试一趟",
     "send": "发送",

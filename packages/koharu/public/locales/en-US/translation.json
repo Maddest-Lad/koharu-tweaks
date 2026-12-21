@@ -38,6 +38,7 @@
     "placeholder": "Ask Koharu to work on this project...",
     "providerChange": "This chat was last used with {{model}}. Sending shares its context with {{next}}.",
     "reasoning": "Reasoning",
+    "repetition": "Paused after repeated tool calls returned the same result. Send a message to continue or change direction.",
     "result": "Result",
     "retry": "Try again",
     "send": "Send",

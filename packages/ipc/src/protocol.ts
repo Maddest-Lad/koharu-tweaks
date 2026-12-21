@@ -43,6 +43,7 @@ export type AgentEvent =
   | { type: 'event'; event: Event }
   | { type: 'completed'; answer: string }
   | { type: 'failed'; error: string }
+  | { type: 'repetition' }
   | { type: 'stopped' }
 
 export type AgentUpdate = {

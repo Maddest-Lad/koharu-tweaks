@@ -38,6 +38,7 @@
     "placeholder": "Demandez à Koharu de travailler sur ce projet…",
     "providerChange": "Le dernier modèle utilisé était {{model}}. L’envoi partagera le contexte avec {{next}}.",
     "reasoning": "Raisonnement",
+    "repetition": "Mise en pause après plusieurs appels d’outils au résultat identique. Envoyez un message pour continuer ou changer de direction.",
     "result": "Résultat",
     "retry": "Réessayer",
     "send": "Envoyer",

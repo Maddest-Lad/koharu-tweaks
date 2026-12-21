@@ -38,6 +38,7 @@
     "placeholder": "讓 Koharu 處理此專案…",
     "providerChange": "此對話上次使用的是 {{model}}。送出後會將對話內容分享給 {{next}}。",
     "reasoning": "推理",
+    "repetition": "多次呼叫工具都傳回相同結果，已暫停。傳送訊息即可繼續或調整方向。",
     "result": "結果",
     "retry": "重試",
     "send": "傳送",

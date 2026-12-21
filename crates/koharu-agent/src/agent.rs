@@ -107,6 +107,7 @@ type Events = Arc<dyn Fn(Event) + Send + Sync>;
 pub(crate) struct Execution {
     pub(crate) stop: CancellationToken,
     batch: AtomicBool,
+    cycles: parking_lot::Mutex<Cycles>,
     pending: parking_lot::Mutex<Option<(u64, String)>>,
     events: Events,
 }
@@ -177,6 +178,7 @@ impl Agent {
         let execution = Arc::new(Execution {
             stop,
             batch: AtomicBool::new(false),
+            cycles: Default::default(),
             pending: parking_lot::Mutex::new(None),
             events: Arc::new(events),
         });
@@ -220,6 +222,9 @@ impl Agent {
             );
             run.record(vec![Message::assistant(note)]);
             self.context = std::mem::take(&mut run.context);
+            if execution.cycles.lock().paused {
+                return Err(error.context(RepeatedCalls));
+            }
             return Err(error);
         }
     }
@@ -359,6 +364,101 @@ fn overflowed(error: &PromptError) -> bool {
     }
 }
 
+/// A tool result can be large. Keep only fingerprints of the last four
+/// passes through a cycle of up to four calls. A new request starts fresh.
+#[derive(Default)]
+struct Cycles {
+    recent: Vec<koharu_scene::Hash>,
+    warned: Option<usize>,
+    paused: bool,
+}
+
+const GUIDANCE: &str = "These calls keep returning the same result. Use what you already read. Change approach, choose a different target or explain the blocker. Repeating this cycle will pause the turn.";
+
+#[derive(Debug)]
+pub struct RepeatedCalls;
+
+impl std::fmt::Display for RepeatedCalls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("paused after repeated tool calls without progress")
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Decision {
+    Allow,
+    Warn,
+    Pause,
+}
+
+impl Cycles {
+    fn observe(
+        &mut self,
+        turn: usize,
+        tool: &str,
+        mut args: Value,
+        result: Option<&Value>,
+        error: Option<&str>,
+    ) -> Decision {
+        if error.is_none()
+            && result.is_some_and(|out| match tool {
+                "edit" => out["noop"] != true,
+                "import" => true,
+                "wait" => out["events"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty()),
+                _ => false,
+            })
+        {
+            self.recent.clear();
+            self.warned = None;
+            return Decision::Allow;
+        }
+        if tool == "edit"
+            && let Some(object) = args.as_object_mut()
+        {
+            object.remove("label");
+        }
+        args.sort_all_objects();
+        // Starting the same page range again issues a new opaque token.
+        // It is the cursor consumed, in args, that identifies progress.
+        let normalized;
+        let mut result = result;
+        if tool == "get_texts"
+            && let Some(output) = result
+            && output["next"].is_string()
+        {
+            let mut value = output.clone();
+            value["next"] = true.into();
+            normalized = value;
+            result = Some(&normalized);
+        }
+        let value = serde_json::to_vec(&(tool, args, result, error)).expect("JSON values");
+        if self.recent.len() == 16 {
+            self.recent.remove(0);
+        }
+        self.recent.push(koharu_scene::Hash::of(&value));
+        for width in 1..=4 {
+            let mut cycles = self.recent.rchunks_exact(width);
+            let Some(last) = cycles.next() else { continue };
+            if cycles.next() != Some(last) || cycles.next() != Some(last) {
+                continue;
+            }
+            if cycles.next() == Some(last) && self.warned.is_some_and(|at| at < turn) {
+                self.paused = true;
+                return Decision::Pause;
+            }
+            if self.warned.is_none() {
+                self.warned = Some(turn);
+                return Decision::Warn;
+            }
+            return Decision::Allow;
+        }
+        self.warned = None;
+        Decision::Allow
+    }
+}
+
 /// Holds each tool call to its tool's schema, as rig-agent doesn't and a
 /// local model has no grammar holding it to, sends one to a tool that isn't
 /// there back to the model, and tells the panel about the rest.
@@ -409,14 +509,24 @@ impl AgentHook for Calls {
         if let Some(refusal) = refusal {
             // A denied call has no outcome, so it finishes here.
             self.execution.finish(None, Some(refusal.clone()));
-            return DispatchAction::skip(refusal);
+            return match self.execution.cycles.lock().observe(
+                event.turn,
+                name,
+                arguments,
+                None,
+                Some(&refusal),
+            ) {
+                Decision::Allow => DispatchAction::skip(refusal),
+                Decision::Warn => DispatchAction::skip(format!("{refusal}. {GUIDANCE}")),
+                Decision::Pause => DispatchAction::stop(RepeatedCalls.to_string()),
+            };
         }
         self.acted.store(true, Ordering::Relaxed);
         DispatchAction::proceed()
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if let EffectKind::ToolCall { .. } = event.kind {
+        if let EffectKind::ToolCall { name, args } = event.kind {
             let (value, error) = match event.outcome {
                 Ok(Answered::ToolResult { result }) => {
                     let output = result.output();
@@ -433,7 +543,20 @@ impl AgentHook for Calls {
                 Ok(_) => (None, None),
                 Err(report) => (None, Some(report.to_string())),
             };
+            let args = serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.clone()));
+            let action = self.execution.cycles.lock().observe(
+                event.turn,
+                name,
+                args,
+                value.as_ref(),
+                error.as_deref(),
+            );
             self.execution.finish(value, error);
+            match action {
+                Decision::Allow => (),
+                Decision::Warn => return OutcomeAction::rewrite_tool_result(&event, GUIDANCE),
+                Decision::Pause => return OutcomeAction::stop(RepeatedCalls.to_string()),
+            }
         }
         OutcomeAction::proceed()
     }
@@ -616,6 +739,94 @@ mod tests {
         let mut usage = Usage::default();
         usage.input_tokens = Some(tokens);
         usage
+    }
+
+    #[tokio::test]
+    async fn repetition_pauses_a_read_or_a_cycle_and_allows_a_redirect() {
+        for cycle in [vec!["get_project"], vec!["get_project", "get_texts"]] {
+            let (_dir, tools, _) = project();
+            let mut turns: Vec<_> = cycle
+                .iter()
+                .cycle()
+                .take(cycle.len() * 4)
+                .enumerate()
+                .map(|(i, tool)| call(&format!("c{i}"), tool, json!({})))
+                .collect();
+            turns.push(reply("Ready."));
+            let model = model(turns);
+            let mut agent = Agent::new(
+                tools.for_chat(Arc::default()),
+                Tools::panel_toolset(),
+                model.clone().erase(),
+                Context::default(),
+            );
+            let error = agent
+                .run("Inspect these pages", CancellationToken::new(), |_| {})
+                .await
+                .unwrap_err();
+            assert!(error.is::<RepeatedCalls>(), "{error:#}");
+            assert_eq!(model.request_count(), cycle.len() * 4);
+            let warned = format!("{:?}", model.requests()[cycle.len() * 3]);
+            assert!(warned.contains(GUIDANCE), "{warned}");
+            let answer = agent
+                .run(
+                    "Only describe the first page",
+                    CancellationToken::new(),
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            assert_eq!(answer, "Ready.");
+            assert!(format!("{:?}", model.requests().last()).contains("Inspect these pages"));
+        }
+    }
+
+    #[test]
+    fn repetition_distinguishes_chapter_progress_edits_and_changed_rereads() {
+        let mut cycles = Cycles::default();
+        for i in 1..=60 {
+            for (tool, args, result) in [
+                (
+                    "get_page",
+                    json!({"page":format!("p{i}")}),
+                    json!({"layers":[]}),
+                ),
+                (
+                    "get_texts",
+                    json!({"cursor":format!("c{i}")}),
+                    json!({"pages":[],"next":"c61"}),
+                ),
+                (
+                    "get_layer",
+                    json!({"layer":"b1"}),
+                    json!({"translation":format!("editor {i}")}),
+                ),
+            ] {
+                assert_eq!(
+                    cycles.observe(i, tool, args, Some(&result), None),
+                    Decision::Allow
+                );
+            }
+        }
+        for i in 1..=6 {
+            let out = json!({"pages":[],"next":format!("c{i}")});
+            let args = if i % 2 == 0 {
+                json!({"end":2,"start":1})
+            } else {
+                json!({"start":1,"end":2})
+            };
+            assert_eq!(
+                cycles.observe(i, "get_texts", args, Some(&out), None),
+                if i % 3 == 0 {
+                    Decision::Warn
+                } else {
+                    Decision::Allow
+                }
+            );
+            if i == 3 {
+                cycles.observe(i, "edit", json!({}), Some(&json!({"changed":["b1"]})), None);
+            }
+        }
     }
 
     #[tokio::test]

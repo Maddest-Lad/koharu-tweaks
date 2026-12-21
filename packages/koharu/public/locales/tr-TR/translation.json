@@ -38,6 +38,7 @@
     "placeholder": "Koharu’dan bu proje üzerinde çalışmasını isteyin…",
     "providerChange": "Bu sohbette en son {{model}} kullanıldı. Gönderdiğinizde bağlam {{next}} ile paylaşılır.",
     "reasoning": "Akıl yürütme",
+    "repetition": "Araç çağrıları sürekli aynı sonucu verdiği için duraklatıldı. Devam etmek veya yön değiştirmek için mesaj gönderin.",
     "result": "Sonuç",
     "retry": "Yeniden dene",
     "send": "Gönder",

@@ -38,6 +38,7 @@
     "placeholder": "Yêu cầu Koharu hỗ trợ dự án này…",
     "providerChange": "Lần trước cuộc trò chuyện này dùng {{model}}. Khi bạn gửi, ngữ cảnh sẽ được chia sẻ với {{next}}.",
     "reasoning": "Suy luận",
+    "repetition": "Đã tạm dừng vì các lần gọi công cụ lặp lại cùng một kết quả. Gửi tin nhắn để tiếp tục hoặc đổi hướng.",
     "result": "Kết quả",
     "retry": "Thử lại",
     "send": "Gửi",
