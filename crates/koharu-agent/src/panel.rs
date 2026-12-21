@@ -1,6 +1,8 @@
 //! The built-in Agent's vocabulary. The scene, project files and the MCP
 //! registration always work in persistent IDs. Only typed fields cross here.
 
+pub(crate) mod texts;
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -24,6 +26,11 @@ pub struct Task {
     blocks: IndexSet<LayerId>,
     layers: IndexSet<LayerId>,
     parts: BTreeMap<LayerId, LayerId>,
+    next: u64,
+    #[serde(skip)]
+    cursor: Option<texts::Cursor>,
+    #[serde(skip)]
+    waited: BTreeMap<koharu_pipeline::RunId, usize>,
 }
 
 impl Task {
@@ -239,22 +246,81 @@ impl Task {
             };
             created.push(json!({"id":id, "label":label}));
         }
-        let pages = |ids: &[PageId]| {
-            ids.iter()
-                .map(|id| self.page(*id))
-                .collect::<Result<Vec<_>>>()
-        };
-        Ok(json!({
-            "created":created,
-            "added":pages(&change.pages.added)?,
-            "removed":pages(&change.pages.removed)?,
-            "reordered":change.pages.reordered,
-            "pages":change.pages.changed.iter().map(|id| self.page(*id)).collect::<Result<Vec<_>>>()?,
-            "changed":change.layers.iter().map(|id| self.layer(*id)).collect::<Result<Vec<_>>>()?,
-        }))
+        let mut result = json!({});
+        let mut changed = Vec::new();
+        if !created.is_empty() {
+            result["created"] = Value::Array(created);
+        }
+        if !change.pages.removed.is_empty() {
+            result["removed"] = json!(
+                change
+                    .pages
+                    .removed
+                    .iter()
+                    .map(|id| self.page(*id))
+                    .collect::<Result<Vec<_>>>()?
+            );
+        }
+        if change.pages.reordered {
+            result["reordered"] = true.into();
+        }
+        if change.layers.is_empty() {
+            for id in &change.pages.changed {
+                changed.push(self.page(*id)?);
+            }
+        } else {
+            for id in &change.layers {
+                if !change
+                    .created
+                    .iter()
+                    .any(|obj| matches!(obj, Created::Layer { id: created, .. } if id == created))
+                {
+                    changed.push(self.layer(*id)?);
+                }
+            }
+        }
+        if !changed.is_empty() {
+            result["changed"] = json!(changed);
+        }
+        if result == json!({}) {
+            result["noop"] = true.into();
+        }
+        Ok(result)
     }
 
-    pub(crate) fn event_page(&self, value: &mut Value) -> Result<()> {
+    pub(crate) fn updates(
+        &mut self,
+        run: koharu_pipeline::RunId,
+        events: &[koharu_pipeline::Event],
+    ) -> Result<Value> {
+        let mut values = serde_json::to_value(events)?;
+        let values = values.as_array_mut().context("expected run events")?;
+        for event in &mut *values {
+            self.event_page(event)?;
+            if let Some(outcome) = event.get_mut("outcome") {
+                self.event_page(outcome)?;
+            }
+            if let Some(fields) = event.as_object_mut() {
+                fields.remove("run");
+            }
+        }
+        let failures: Vec<_> = values
+            .iter()
+            .filter(|event| event["kind"] == "failed")
+            .cloned()
+            .collect();
+        let status = match values.last() {
+            Some(event) if event["kind"] == "ended" => event["outcome"].clone(),
+            Some(event) if event["kind"] == "queued" => json!({"kind":"queued"}),
+            _ => json!({"kind":"running"}),
+        };
+        let seen = self.waited.insert(run, values.len()).unwrap_or_default();
+        Ok(
+            json!({"status":status,"events":values.get(seen..).unwrap_or_default(), "failures":failures}),
+        )
+    }
+
+    fn event_page(&self, value: &mut Value) -> Result<()> {
         if let Some(id) = value.get_mut("page") {
             *id = self.page(serde_json::from_value(id.take())?)?.into();
         }
@@ -294,7 +360,10 @@ impl<T: Tool<Error = ToolExecutionError>> Tool for Panel<T> {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        self.0.description()
+        match T::NAME {
+            "wait" => "Wait up to 30 seconds. Returns status, new events and page failures.".into(),
+            _ => self.0.description(),
+        }
     }
     fn annotations(&self) -> ToolAnnotations {
         self.0.annotations()

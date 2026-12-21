@@ -80,6 +80,7 @@ impl Tools {
     pub fn panel_toolset() -> ToolSet {
         let mut tools = ToolSet::default();
         tools.add_tool(Panel(GetProject));
+        tools.add_tool(crate::panel::texts::GetTexts);
         tools.add_tool(Panel(GetPage));
         tools.add_tool(Panel(GetLayer));
         tools.add_tool(Panel(Edit));
@@ -455,17 +456,10 @@ impl Tool for Wait {
         } else {
             history.await.map_err(failed)
         }?;
-        let mut answer = serde_json::to_value(events).map_err(failed)?;
         if let Some(task) = &tools.task {
-            let task = task.lock();
-            for event in answer.as_array_mut().into_iter().flatten() {
-                task.event_page(event).map_err(failed)?;
-                if let Some(outcome) = event.get_mut("outcome") {
-                    task.event_page(outcome).map_err(failed)?;
-                }
-            }
+            return task.lock().updates(args.run, &events).map_err(failed);
         }
-        Ok(answer)
+        serde_json::to_value(events).map_err(failed)
     }
 }
 
@@ -926,6 +920,54 @@ mod tests {
             history.steps.last().map(String::as_str),
             Some("Add rasters")
         );
+    }
+
+    #[tokio::test]
+    async fn panel_chapter_edits_and_run_receipts_are_compact() {
+        let (_dir, session) = crate::panel::texts::chapter();
+        let tools = Tools::new(
+            Arc::new(Mutex::new(session)),
+            Pipeline::new(PipelineConfig::default()),
+            Renderer::new(),
+        )
+        .for_chat(Arc::new(Mutex::new(Task::default())));
+        let mut ctx = tools.tool_context();
+        let chapter = crate::panel::texts::GetTexts
+            .call(&mut ctx, serde_json::from_value(json!({})).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(chapter["pages"].as_array().unwrap().len(), 60);
+        let edit =
+            json!({"label":"Polish","ops":[{"op":"set_text","layer":"b1","text":"Hold on!"}]});
+        let change = Panel(Edit).call(&mut ctx, edit.clone()).await.unwrap();
+        assert_eq!(change, json!({"changed":["b1"]}));
+        let noop = Panel(Edit).call(&mut ctx, edit).await.unwrap();
+        assert_eq!(noop, json!({"noop":true}));
+        let page = tools.session.lock().project().pages().next().unwrap().id;
+        let run = RunId(2);
+        let mut task = tools.task.as_ref().unwrap().lock();
+        let mut events = vec![Event::Queued { run, steps: 1 }];
+        assert_eq!(
+            task.updates(run, &events).unwrap()["events"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        events.push(Event::Failed {
+            run,
+            page,
+            stage: Stage::Translate,
+            reason: "offline".into(),
+        });
+        events.push(Event::Ended {
+            run,
+            outcome: koharu_pipeline::Outcome::Done,
+        });
+        let update = task.updates(run, &events).unwrap();
+        assert_eq!(update["events"].as_array().unwrap().len(), 2);
+        assert_eq!(update["failures"][0]["page"], "p1");
+        assert_eq!(task.updates(run, &events).unwrap()["events"], json!([]));
     }
 
     #[tokio::test]
