@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, ensure};
-use koharu_agent::{Agent, AgentConfig, Panel, Tools};
+use koharu_agent::{Agent, AgentConfig, Panel, Selection, Tools};
 use koharu_llm::{Context, Size};
 use koharu_scene::Uuid;
 use rig_agent::tool::ToolSet;
@@ -104,6 +104,7 @@ pub async fn run_agent(
     session: String,
     prompt: String,
     model: String,
+    selection: Selection,
 ) -> Result<String> {
     let mut project = app.project.lock();
     let project = project.as_mut().context("no project is open")?;
@@ -126,6 +127,7 @@ pub async fn run_agent(
         AgentEvent::Sent {
             prompt: prompt.clone(),
             model: model.clone(),
+            selection: selection.clone(),
         },
         None,
     );
@@ -145,7 +147,10 @@ pub async fn run_agent(
             }
             let mut work = chat.work.lock().await;
             let result = async {
+                let scene = tools.session().lock().project();
+                let assignment = chat.task.lock().begin(&scene, selection);
                 let connected = async {
+                    assignment?;
                     ensure!(saved, "the prompt couldn't be saved");
                     let config: AgentConfig = koharu_config::get()?;
                     ensure!(

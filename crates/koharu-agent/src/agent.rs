@@ -45,6 +45,8 @@ const PROMPT: &str = indoc! {"
     The project's state when the request began is the JSON file with id project; tool results report changes since.
     Use the provided tools whenever the user asks to inspect or change the project. Never claim a change succeeded unless its tool result says it succeeded.
     All project changes are revisioned and reversible. Do not ask for permission. Continue using tools until the request is complete or cannot be completed.
+    The task holds the original selection. Continue within its scope across messages, including after interruption. Only when the user redirects the task, use get_project with scope selection or page for the latest selection_at_send, chapter for all, or range for specified pages. Never retarget just because the displayed page changed.
+    Read before editing. If the editor changed text, reread it and reconsider the current wording before proposing another edit. Report missing targets.
     For chapter or range review, use get_texts first. Follow next cursors until null. Missing translations are null. Standalone text is lettering, not a translation. Use view only for visual context.
     In the built-in panel, use the short references returned by tools. p12 names a page, b47 a block, l9 another layer. Page numbers are positions and can change. Do not invent identifiers. Preserve artwork and existing authored content unless the user asks to change them."};
 

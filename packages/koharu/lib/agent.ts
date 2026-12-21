@@ -9,6 +9,7 @@ import {
   type Entry,
   type Event,
   type Transcript,
+  type Selection,
 } from '@koharu/ipc/protocol'
 
 /** The transcript is local to the project. Model context may be much shorter. */
@@ -306,14 +307,19 @@ export function stopGeneration(session: string, run?: string) {
     })
 }
 
-export function submitMessage(session: string, message: string, model: string) {
+export function submitMessage(
+  session: string,
+  message: string,
+  model: string,
+  selection: Selection,
+) {
   const request = { session, stopped: false }
   unacknowledged.add(request)
   useConversation.setState((state) => ({ submitting: state.submitting + 1, prompt: '' }))
   sending = sending.then(async () => {
     if (useConversation.getState().session !== session) return
     try {
-      const run = await commands.runAgent(session, message, model)
+      const run = await commands.runAgent(session, message, model, selection)
       if (request.stopped) await commands.stopAgent(session, run)
     } catch (error) {
       useConversation.setState((state) =>

@@ -79,7 +79,7 @@ impl Tools {
 
     pub fn panel_toolset() -> ToolSet {
         let mut tools = ToolSet::default();
-        tools.add_tool(Panel(GetProject));
+        tools.add_tool(crate::panel::guard::Outline);
         tools.add_tool(crate::panel::texts::GetTexts);
         tools.add_tool(Panel(GetPage));
         tools.add_tool(Panel(GetLayer));
@@ -147,7 +147,7 @@ impl Tools {
         if let Some(task) = &self.task {
             let mut task = task.lock();
             task.observe(&scene)?;
-            task.answer(&query, &mut answer)?;
+            task.answer(&scene, &query, &mut answer)?;
         }
         Ok(answer)
     }
@@ -157,13 +157,15 @@ impl Tools {
         session: &mut Session,
         edit: koharu_scene::Edit,
     ) -> Result<Value, ToolExecutionError> {
-        let change = session.apply(edit).map_err(failed)?;
         if let Some(task) = &self.task {
             let mut task = task.lock();
-            task.observe(&session.project()).map_err(failed)?;
-            return task.change(&change).map_err(failed);
+            task.check(&session.project(), &edit).map_err(failed)?;
+            let change = session.apply(edit).map_err(failed)?;
+            let scene = session.project();
+            task.observe(&scene).map_err(failed)?;
+            return task.change(&scene, &change).map_err(failed);
         }
-        serde_json::to_value(change).map_err(failed)
+        serde_json::to_value(session.apply(edit).map_err(failed)?).map_err(failed)
     }
 }
 
@@ -362,6 +364,12 @@ impl Tool for Run {
 
     async fn call(&self, context: &mut ToolContext, args: RunArgs) -> Result<String, Self::Error> {
         let tools = project(context)?;
+        if let Some(task) = &tools.task {
+            let scene = tools.session.lock().project();
+            task.lock()
+                .check_target(&scene, &args.target)
+                .map_err(failed)?;
+        }
         let request = Request {
             target: args.target,
             stages: args.stages,
@@ -920,6 +928,107 @@ mod tests {
             history.steps.last().map(String::as_str),
             Some("Add rasters")
         );
+    }
+
+    #[tokio::test]
+    async fn panel_guard_checks_only_the_read_targets_before_an_atomic_edit() {
+        let (_dir, session) = crate::panel::texts::chapter();
+        let scene = session.project();
+        let page = scene.pages().nth(11).unwrap().id;
+        let other = scene.pages().nth(17).unwrap().id;
+        let layers = scene.story(page).unwrap();
+        let book = Arc::new(Mutex::new(Task::default()));
+        let tools = Tools::new(
+            Arc::new(Mutex::new(session)),
+            Pipeline::new(PipelineConfig::default()),
+            Renderer::new(),
+        )
+        .for_chat(book.clone());
+        book.lock()
+            .begin(
+                &scene,
+                crate::Selection {
+                    page: Some(page),
+                    pages: vec![page],
+                    layers: vec![layers[0], layers[2], layers[3]],
+                },
+            )
+            .unwrap();
+        let mut ctx = tools.tool_context();
+        let texts = crate::panel::texts::GetTexts
+            .call(&mut ctx, serde_json::from_value(json!({})).unwrap())
+            .await
+            .unwrap();
+        let rows = &texts["pages"][11]["blocks"];
+        let a = &rows[0]["id"];
+        let b = &rows[2]["id"];
+        let c = &texts["pages"][17]["blocks"][0]["id"];
+        let manual = |id: LayerId, text: &str| {
+            tools
+                .session
+                .lock()
+                .apply(
+                    serde_json::from_value(
+                        json!({"label":"manual","ops":[{"op":"set_text","layer":id,"text":text}]}),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        };
+        let proposal = json!({"label":"polish","ops":[
+            {"op":"set_text","layer":a,"text":"first"},
+            {"op":"set_text","layer":b,"text":"second"}
+        ]});
+        manual(layers[2], "editor wording");
+        book.lock()
+            .begin(
+                &scene,
+                crate::Selection {
+                    page: Some(other),
+                    pages: vec![other],
+                    layers: vec![],
+                },
+            )
+            .unwrap();
+        let assignment = &tools.context().unwrap()["task"];
+        assert_eq!(assignment["selection"]["page"], "p12");
+        assert_eq!(assignment["selection_at_send"]["page"], "p18");
+        let before = tools.session.lock().history().current;
+        let error = Panel(Edit)
+            .call(&mut ctx, proposal.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("changed_since_read"), "{error}");
+        assert_eq!(tools.session.lock().history().current, before);
+        let read = Panel(GetLayer)
+            .call(&mut ctx, json!({"layer":b}))
+            .await
+            .unwrap();
+        assert_eq!(
+            read["translation"]["content"][0]["insert"],
+            "editor wording"
+        );
+        manual(scene.story(other).unwrap()[0], "elsewhere");
+        Panel(Edit).call(&mut ctx, proposal).await.unwrap();
+        let other_edit =
+            json!({"label":"outside","ops":[{"op":"set_text","layer":c,"text":"third"}]});
+        let error = Panel(Edit)
+            .call(&mut ctx, other_edit.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("out_of_scope"), "{error}");
+        crate::panel::guard::Outline
+            .call(
+                &mut ctx,
+                serde_json::from_value(json!({"scope":"page"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        Panel(GetPage)
+            .call(&mut ctx, json!({"page":"p18"}))
+            .await
+            .unwrap();
+        Panel(Edit).call(&mut ctx, other_edit).await.unwrap();
     }
 
     #[tokio::test]

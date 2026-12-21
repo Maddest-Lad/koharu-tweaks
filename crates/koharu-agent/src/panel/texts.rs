@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Context as _, Result, ensure};
-use koharu_scene::{Answer, PageId, PlainText, Query, Revision, Session};
+use koharu_scene::{Answer, PageId, PlainText, Project, Query, Revision, Session};
 use rig_core::{
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolExecutionError},
@@ -71,6 +71,7 @@ struct Page {
 
 #[derive(Clone)]
 pub(super) struct Cursor {
+    scene: Project,
     revision: Revision,
     pages: Arc<Vec<Page>>,
     page: usize,
@@ -123,6 +124,7 @@ impl Task {
                     });
                 }
                 Cursor {
+                    scene,
                     revision: session.revision(),
                     pages: Arc::new(pages),
                     page: 0,
@@ -170,6 +172,9 @@ impl Task {
                     break;
                 }
                 used += bytes;
+                self.guard
+                    .seen
+                    .insert(row.layer, Self::stamp(&cursor.scene, row.layer)?);
                 blocks.push(entry);
             }
             if blocks.is_empty() && !page.rows.is_empty() {

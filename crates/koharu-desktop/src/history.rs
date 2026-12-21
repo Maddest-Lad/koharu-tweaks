@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use koharu_agent::{Event, Task};
+use koharu_agent::{Event, Selection, Task};
 use koharu_llm::Context;
 use koharu_scene::{Session, Uuid};
 use parking_lot::Mutex;
@@ -26,10 +26,20 @@ const PAGE: i64 = 20;
 #[derive(Clone, Debug, Deserialize, Serialize, Type)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    Sent { prompt: String, model: String },
-    Event { event: Event },
-    Completed { answer: String },
-    Failed { error: String },
+    Sent {
+        prompt: String,
+        model: String,
+        selection: Selection,
+    },
+    Event {
+        event: Event,
+    },
+    Completed {
+        answer: String,
+    },
+    Failed {
+        error: String,
+    },
     Stopped,
 }
 
@@ -190,7 +200,7 @@ impl History {
                         serde_json::to_vec(&entry.event)?
                     ],
                 )?;
-                if let AgentEvent::Sent { prompt, model } = &entry.event {
+                if let AgentEvent::Sent { prompt, model, .. } = &entry.event {
                     tx.execute(
                         "UPDATE chats SET title=coalesce(title,substr(?,1,96)),model=?,updated=? WHERE id=?",
                         params![prompt, model, entry.at, write.chat],
@@ -518,6 +528,7 @@ mod tests {
             AgentEvent::Sent {
                 prompt: run.into(),
                 model: "test/local".into(),
+                selection: Selection::default(),
             },
             None,
         );

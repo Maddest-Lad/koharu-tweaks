@@ -39,7 +39,7 @@ export type AgentConfig = {
 }
 
 export type AgentEvent =
-  | { type: 'sent'; prompt: string; model: string }
+  | { type: 'sent'; prompt: string; model: string; selection: Selection }
   | { type: 'event'; event: Event }
   | { type: 'completed'; answer: string }
   | { type: 'failed'; error: string }
@@ -1286,6 +1286,12 @@ export type RubyEdit =
 /**  A run, numbered in the order runs were asked for. */
 export type RunId = number
 
+export type Selection = {
+  page: PageId | null
+  pages: PageId[]
+  layers: LayerId[]
+}
+
 /**  A series: its chapters in reading order. */
 export type Series = {
   title: string
@@ -1651,9 +1657,9 @@ export const commands = {
     runner('get_pipeline_events', (options) =>
       invoke<PipelineEvent[]>('get_pipeline_events', {}, options),
     ),
-  runAgent: (session: string, prompt: string, model: string) =>
+  runAgent: (session: string, prompt: string, model: string, selection: Selection) =>
     runner('run_agent', (options) =>
-      invoke<string>('run_agent', { session, prompt, model }, options),
+      invoke<string>('run_agent', { session, prompt, model, selection }, options),
     ),
   stopAgent: (session: string, run: string) =>
     runner('stop_agent', (options) => invoke<null>('stop_agent', { session, run }, options)),

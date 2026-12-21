@@ -26,6 +26,7 @@ import {
   type PlainText,
   type Preferences,
   type ProjectAnswer,
+  type Selection,
 } from '@koharu/ipc/protocol'
 import { toast } from '@koharu/ui/components/toast'
 
@@ -128,6 +129,17 @@ export function send<Args extends unknown[]>(
     .mutate()
     .catch(() => undefined)
     .finally(() => observer.reset())
+}
+
+/** Freeze the editor targets immediately, including when a prompt will
+ * wait for an earlier Send acknowledgement. */
+export function agentSelection(): Selection {
+  const { selectedPages, selectedLayers } = useKoharuStore.getState()
+  return {
+    page: queryClient.getQueryData<ProjectView | null>(projectKey)?.page ?? null,
+    pages: [...selectedPages],
+    layers: [...selectedLayers],
+  }
 }
 
 const projectQuery = queryOptions({

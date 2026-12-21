@@ -4,7 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AgentPanel } from '@/components/editor/AgentPanel'
 import { closeConversation, receiveAgent, restoreConversation, useConversation } from '@/lib/agent'
-import { modelsKey, preferencesKey, queryClient } from '@/lib/queries'
+import { modelsKey, preferencesKey, projectKey, queryClient } from '@/lib/queries'
+import { useKoharuStore } from '@/lib/store'
 import { commands, type Entry, type Transcript } from '@koharu/ipc/protocol'
 
 function snapshot(entries: Entry[] = []): Transcript {
@@ -24,7 +25,13 @@ function entry(seq: number, event: Entry['event'], run = 'one'): Entry {
   return { seq, run, event, at: seq * 1000 }
 }
 
-const sent = entry(1, { type: 'sent', prompt: 'Translate the chapter', model: 'old/local' })
+const selection = { page: 'p12', pages: ['p12'], layers: ['a', 'b', 'c'] }
+const sent = entry(1, {
+  type: 'sent',
+  selection,
+  prompt: 'Translate the chapter',
+  model: 'old/local',
+})
 const partial = entry(2, { type: 'event', event: { type: 'text', delta: 'An incomplete answer' } })
 
 function show() {
@@ -97,12 +104,16 @@ describe('Agent panel', () => {
     fireEvent.keyDown(input, { key: 'Enter' })
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1))
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    queryClient.setQueryData(projectKey, { page: 'p12' })
+    useKoharuStore.setState({ selectedLayers: selection.layers, selectedPages: selection.pages })
     fireEvent.change(input, { target: { value: 'Keep the names' } })
     fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    queryClient.setQueryData(projectKey, { page: 'p18' })
+    useKoharuStore.setState({ selectedLayers: [], selectedPages: ['p18'] })
     first.resolve('one')
     await waitFor(() => expect(stop).toHaveBeenCalledWith('open', 'one'))
     await waitFor(() =>
-      expect(send).toHaveBeenLastCalledWith('open', 'Keep the names', 'new/local'),
+      expect(send).toHaveBeenLastCalledWith('open', 'Keep the names', 'new/local', selection),
     )
     const started = (call: number) =>
       entry(call + 1, {
@@ -120,7 +131,11 @@ describe('Agent panel', () => {
           error: null,
         },
       })
-    const redirect = entry(4, { type: 'sent', prompt: 'Keep the names', model: 'new/local' }, 'two')
+    const redirect = entry(
+      4,
+      { type: 'sent', selection, prompt: 'Keep the names', model: 'new/local' },
+      'two',
+    )
     act(() => {
       for (const item of [
         sent,

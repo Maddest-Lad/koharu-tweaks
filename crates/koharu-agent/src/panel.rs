@@ -1,6 +1,7 @@
 //! The built-in Agent's vocabulary. The scene, project files and the MCP
 //! registration always work in persistent IDs. Only typed fields cross here.
 
+pub(crate) mod guard;
 pub(crate) mod texts;
 
 use std::collections::BTreeMap;
@@ -22,6 +23,7 @@ use crate::{failed, project};
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Task {
     project: Option<ProjectId>,
+    guard: guard::Guard,
     pages: IndexSet<PageId>,
     blocks: IndexSet<LayerId>,
     layers: IndexSet<LayerId>,
@@ -198,9 +200,16 @@ impl Task {
         Ok(())
     }
 
-    pub(crate) fn answer(&self, query: &Query, value: &mut Value) -> Result<()> {
+    pub(crate) fn answer(
+        &mut self,
+        scene: &Project,
+        query: &Query,
+        value: &mut Value,
+    ) -> Result<()> {
+        self.remember(scene, query)?;
         match query {
             Query::GetProject => {
+                value["task"] = self.assignment(scene)?;
                 value
                     .as_object_mut()
                     .context("expected a project")?
@@ -229,7 +238,14 @@ impl Task {
         Ok(())
     }
 
-    pub(crate) fn change(&mut self, change: &Change) -> Result<Value> {
+    pub(crate) fn change(&mut self, scene: &Project, change: &Change) -> Result<Value> {
+        for &id in &change.layers {
+            if scene.layer(id).is_ok() {
+                self.guard.seen.insert(id, Self::stamp(scene, id)?);
+            } else {
+                self.guard.seen.remove(&id);
+            }
+        }
         let mut created = Vec::new();
         for object in &change.created {
             let (id, label) = match object {

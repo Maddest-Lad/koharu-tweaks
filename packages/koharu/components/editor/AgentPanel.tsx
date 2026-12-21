@@ -27,7 +27,7 @@ import {
   type Turn,
 } from '@/lib/agent'
 import { modelName, REASONING } from '@/lib/models'
-import { useModels, usePreferences, useSavePreferences } from '@/lib/queries'
+import { agentSelection, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import { type AgentConfig } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
@@ -330,7 +330,7 @@ export function AgentPanel() {
     const message = prompt.trim()
     if (!message || !model || !session || loading || unsaved) return
     following.current = true
-    submitMessage(session, message, model)
+    submitMessage(session, message, model, agentSelection())
   }
 }
 
