@@ -96,6 +96,10 @@ type Targets = BTreeMap<PageId, Option<Arc<[LayerId]>>>;
 pub struct Translations(BTreeMap<RunId, Targets>);
 
 impl Translations {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn covering(&self, page: PageId, block: LayerId) -> impl Iterator<Item = RunId> + '_ {
         self.0.iter().filter_map(move |(run, pages)| {
             let blocks = pages.get(&page)?;

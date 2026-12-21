@@ -6,6 +6,7 @@ use std::sync::Arc;
 use futures::future::{AbortHandle, Abortable};
 use koharu_agent::AgentConfig;
 use koharu_config::secrets::SecretString;
+use koharu_llm::lm_studio::{self, StudioAction, StudioModel};
 use koharu_llm::{Model, Providers, SignInPrompt, VENDORS};
 use koharu_pipeline::PipelineConfig;
 use koharu_renderer::RendererConfig;
@@ -77,6 +78,26 @@ pub async fn save_preferences(
 #[specta::specta]
 pub async fn list_models() -> Vec<Model> {
     koharu_llm::models().await
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn list_studio_models() -> Result<Vec<StudioModel>> {
+    Ok(lm_studio::inventory().await?)
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn manage_studio_model(app: State<'_, Arc<App>>, action: StudioAction) -> Result<()> {
+    if app.project.lock().as_ref().is_some_and(|project| {
+        project.run.is_some() || !app.pipeline.translations(&project.session).is_empty()
+    }) {
+        return Err(anyhow::anyhow!(
+            "Wait for the Agent and translation jobs to finish before changing loaded models"
+        )
+        .into());
+    }
+    Ok(lm_studio::manage(action).await?)
 }
 
 /// A vendor, by rig's name, and whether its sign-in or key is stored. What

@@ -1,6 +1,6 @@
 'use client'
 
-import { useMutation } from '@tanstack/react-query'
+import { useIsMutating, useMutation } from '@tanstack/react-query'
 import {
   ArrowUp,
   Bot,
@@ -27,7 +27,7 @@ import {
   useConversation,
   type Turn,
 } from '@/lib/agent'
-import { modelName, REASONING } from '@/lib/models'
+import { modelName, REASONING, vendorOf } from '@/lib/models'
 import { agentSelection, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
 import { type AgentConfig, type ReviewProgress } from '@koharu/ipc/protocol'
@@ -43,6 +43,8 @@ import { Spinner } from '@koharu/ui/components/spinner'
 import { Textarea } from '@koharu/ui/components/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 import { cn } from '@koharu/ui/lib/utils'
+
+import { AgentPresets, StudioControls, studioActionKey } from './AgentControls'
 
 /** The in-app agent's conversation about the open project, as Claude Desktop and Codex lay a chat
  * out: the user's messages in bubbles, the agent's replies as plain text with its thinking and
@@ -62,6 +64,7 @@ export function AgentPanel() {
     recovery,
     model: previousModel,
   } = useConversation()
+  const changingModel = useIsMutating({ mutationKey: studioActionKey }) > 0
   const progress = useAgentProgress(session).data
   const [history, setHistory] = useState(false)
   const shown = useKoharuStore((state) => state.panel === 'agent')
@@ -105,6 +108,8 @@ export function AgentPanel() {
 
   const config = preferences.agent
   const model = config.model ?? null
+  const studio = model && vendorOf(model) === 'lmstudio'
+  const usage = turns.findLast((turn) => turn.role === 'assistant' && turn.tokens !== undefined)
   const picker =
     'h-6 w-auto max-w-36 min-w-0 gap-1 border-0 bg-transparent px-1.5 text-[11px] text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
 
@@ -191,6 +196,17 @@ export function AgentPanel() {
           </p>
         )}
         <div className='rounded-2xl border border-input bg-background p-2 shadow-xs transition-colors focus-within:border-ring'>
+          <div className='mb-1 flex min-w-0 items-center justify-between gap-1'>
+            <AgentPresets disabled={recovery === 'read_only'} />
+            {studio && shown && (
+              <StudioControls
+                key={model}
+                reference={model}
+                busy={busy || changingModel}
+                tokens={usage?.role === 'assistant' && usage.model === model ? usage.tokens : null}
+              />
+            )}
+          </div>
           <Textarea
             id='agent-message'
             value={prompt}
@@ -326,6 +342,7 @@ export function AgentPanel() {
                   size='icon-sm'
                   aria-label={t('agent.send')}
                   disabled={
+                    (studio && changingModel) ||
                     !prompt.trim() ||
                     !model ||
                     !session ||
@@ -358,7 +375,16 @@ export function AgentPanel() {
 
   function submit() {
     const message = prompt.trim()
-    if (!message || !model || !session || loading || unsaved || recovery === 'read_only') return
+    if (
+      (studio && changingModel) ||
+      !message ||
+      !model ||
+      !session ||
+      loading ||
+      unsaved ||
+      recovery === 'read_only'
+    )
+      return
     following.current = true
     submitMessage(session, message, model, agentSelection())
   }
@@ -449,6 +475,7 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
     turn.state === 'running' &&
     (last === undefined ||
       last.type === 'revisited' ||
+      last.type === 'continuing' ||
       (last.type === 'tool' && last.state !== 'running') ||
       (last.type === 'thinking' && last.ended !== null))
   return (
@@ -458,6 +485,10 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
           <Markdown key={index} className='text-foreground select-text'>
             {part.text}
           </Markdown>
+        ) : part.type === 'continuing' ? (
+          <p key={index} role='status' className='text-[11px] text-muted-foreground'>
+            {t('agent.continuing', { attempt: part.attempt, limit: part.limit })}
+          </p>
         ) : part.type === 'damaged' ? (
           <p key={index} className='text-[11px] text-destructive'>
             {t('agent.unreadable')}
@@ -532,6 +563,11 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
       {turn.state === 'failed' && (
         <p className='text-xs leading-5 wrap-anywhere text-destructive select-text'>
           {turn.error || t('agent.failed')}
+        </p>
+      )}
+      {turn.state === 'output_limit' && (
+        <p role='status' className='text-[11px] leading-4 text-muted-foreground'>
+          {t('agent.outputLimit')}
         </p>
       )}
       {turn.state === 'repetition' && (

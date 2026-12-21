@@ -199,6 +199,8 @@ pub async fn run_agent(
                     );
                     if let Some((name, connected)) = &work.connection
                         && name == &model
+                        // LM Studio can reload a different context window between turns.
+                        && !model.split_once('/').is_some_and(|(vendor, _)| vendor == koharu_llm::lm_studio::PROVIDER_NAME)
                     {
                         return anyhow::Ok((config, connected.clone()));
                     }
@@ -253,6 +255,7 @@ pub async fn run_agent(
                 Ok(answer) => AgentEvent::Completed { answer },
                 Err(_) if stop.is_cancelled() => AgentEvent::Stopped,
                 Err(error) if error.is::<koharu_agent::RepeatedCalls>() => AgentEvent::Repetition,
+                Err(error) if error.is::<koharu_agent::OutputLimit>() => AgentEvent::OutputLimit,
                 Err(error) => AgentEvent::Failed {
                     error: format!("{error:#}"),
                 },

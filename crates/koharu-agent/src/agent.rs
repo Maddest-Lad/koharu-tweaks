@@ -5,7 +5,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -77,6 +77,13 @@ impl koharu_config::Section for AgentConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 #[derive(specta::Type)]
 pub enum Event {
+    Continuing {
+        attempt: u8,
+        limit: u8,
+    },
+    ContextUsed {
+        tokens: Option<u64>,
+    },
     Text {
         delta: String,
     },
@@ -111,6 +118,7 @@ type Events = Arc<dyn Fn(Event) + Send + Sync>;
 pub(crate) struct Execution {
     pub(crate) stop: CancellationToken,
     batch: AtomicBool,
+    next_call: AtomicU64,
     cycles: parking_lot::Mutex<Cycles>,
     pending: parking_lot::Mutex<Option<(u64, String)>>,
     // Rig commits a whole batch together. A worker can finish successfully
@@ -197,13 +205,21 @@ impl Agent {
         let execution = Arc::new(Execution {
             stop,
             batch: AtomicBool::new(false),
+            next_call: AtomicU64::new(1),
             cycles: Default::default(),
             pending: parking_lot::Mutex::new(None),
             receipts: Default::default(),
             events: Arc::new(events),
         });
+        const MAX_CONTINUATIONS: u8 = 4;
+        let mut prompt = prompt;
+        let mut continuations = 0;
+        let mut partials = std::collections::HashSet::new();
         let mut retry = true;
         loop {
+            if execution.stop.is_cancelled() && continuations > 0 {
+                return Err(anyhow!("interrupted"));
+            }
             let run = Arc::new(Mutex::new(Run {
                 context: self.context.clone(),
                 earlier: self.context.messages().len(),
@@ -211,6 +227,7 @@ impl Agent {
                 prompt: Some(Message::user(prompt)),
                 partial: String::new(),
                 usage: Usage::default(),
+                length: false,
             }));
             let result = self.attempt(prompt, &execution, &run).await;
             let mut run = run.lock().await;
@@ -243,10 +260,32 @@ impl Agent {
             );
             run.record(vec![Message::assistant(note)]);
             self.context = std::mem::take(&mut run.context);
-            if execution.cycles.lock().paused {
-                return Err(error.context(RepeatedCalls));
+            let advanced = {
+                let mut cycles = execution.cycles.lock();
+                if cycles.paused {
+                    return Err(error.context(RepeatedCalls));
+                }
+                std::mem::take(&mut cycles.advanced)
+            };
+            if !run.length || execution.stop.is_cancelled() {
+                return Err(error);
             }
-            return Err(error);
+            // Give a reasoning-only cutoff one fresh attempt. Further attempts
+            // must yield new text or useful tool work. Never retry indefinitely.
+            let text = run.partial.trim();
+            let new_text =
+                !text.is_empty() && partials.insert(koharu_scene::Hash::of(text.as_bytes()));
+            if continuations == MAX_CONTINUATIONS || (continuations > 0 && !advanced && !new_text) {
+                return Err(error.context(OutputLimit));
+            }
+            continuations += 1;
+            (execution.events)(Event::Continuing {
+                attempt: continuations,
+                limit: MAX_CONTINUATIONS,
+            });
+            prompt = "Continue the interrupted request from the next unfinished item. Use smaller batches, keep the answer concise and do not repeat text or confirmed actions. Check current project progress first.";
+            execution.receipts.lock().clear();
+            execution.batch.store(false, Ordering::Release);
         }
     }
 
@@ -384,9 +423,19 @@ struct Cycles {
     recent: Vec<koharu_scene::Hash>,
     warned: Option<usize>,
     paused: bool,
+    advanced: bool,
 }
 
 const GUIDANCE: &str = "These calls keep returning the same result. Use what you already read. Change approach, choose a different target or explain the blocker. Repeating this cycle will pause the turn.";
+
+#[derive(Debug)]
+pub struct OutputLimit;
+
+impl std::fmt::Display for OutputLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("output limit reached again, automatic continuation paused")
+    }
+}
 
 #[derive(Debug)]
 pub struct RepeatedCalls;
@@ -423,6 +472,7 @@ impl Cycles {
                 _ => false,
             })
         {
+            self.advanced = true;
             self.recent.clear();
             self.warned = None;
             return Decision::Allow;
@@ -450,14 +500,24 @@ impl Cycles {
         if self.recent.len() == 16 {
             self.recent.remove(0);
         }
-        self.recent.push(koharu_scene::Hash::of(&value));
+        let hash = koharu_scene::Hash::of(&value);
+        if error.is_none()
+            && matches!(
+                tool,
+                "get_texts" | "get_layer" | "get_page" | "view" | "mark_reviewed"
+            )
+            && !self.recent.contains(&hash)
+        {
+            self.advanced = true;
+        }
+        self.recent.push(hash);
         for width in 1..=4 {
             let mut cycles = self.recent.rchunks_exact(width);
             let Some(last) = cycles.next() else { continue };
             if cycles.next() != Some(last) || cycles.next() != Some(last) {
                 continue;
             }
-            if cycles.next() == Some(last) && self.warned.is_some_and(|at| at < turn) {
+            if cycles.next() == Some(last) && self.warned.is_some_and(|at| at != turn) {
                 self.paused = true;
                 return Decision::Pause;
             }
@@ -507,7 +567,8 @@ impl AgentHook for Calls {
             return DispatchAction::skip("interrupted before execution");
         }
         self.execution.batch.store(true, Ordering::Release);
-        let call = event.id.as_u64();
+        // Rig's effect IDs start over on each automatic continuation.
+        let call = self.execution.next_call.fetch_add(1, Ordering::Relaxed);
         *self.execution.pending.lock() = Some((call, name.clone()));
         let arguments = serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.clone()));
         (self.execution.events)(Event::ToolStarted {
@@ -596,6 +657,7 @@ struct Run {
     earlier: usize,
     prompt: Option<Message>,
     partial: String,
+    length: bool,
     /// How much of rig's history of the run it has.
     seen: usize,
     /// What the last model call reported, which covers its reply.
@@ -666,7 +728,11 @@ impl AgentHook for Window {
         _: &HookContext,
         event: ModelTurnFinished<'_>,
     ) -> ModelTurnAction {
+        (self.execution.events)(Event::ContextUsed {
+            tokens: event.usage.context_tokens().filter(|&tokens| tokens > 0),
+        });
         if matches!(event.finish_reason, Some(FinishReason::Length)) {
+            self.run.lock().await.length = true;
             return ModelTurnAction::stop(
                 "finish_reason=Length: the model reached its output limit",
             );
@@ -1009,7 +1075,7 @@ mod tests {
         let events = events.lock().unwrap_or_else(PoisonError::into_inner);
         let calls: Vec<_> = events
             .iter()
-            .filter(|event| !matches!(event, Event::ToolInput { .. }))
+            .filter(|event| !matches!(event, Event::ToolInput { .. } | Event::ContextUsed { .. }))
             .collect();
         assert!(
             matches!(
@@ -1090,12 +1156,8 @@ mod tests {
             model.clone().erase(),
             context,
         );
-        agent
-            .run("Read the page.", CancellationToken::new(), |_| {})
-            .await
-            .unwrap_err();
         let answer = agent
-            .run("continue", CancellationToken::new(), |_| {})
+            .run("Read the page.", CancellationToken::new(), |_| {})
             .await
             .unwrap();
         assert_eq!(answer, "Done.");
@@ -1171,13 +1233,12 @@ mod tests {
             .run("Earlier question", CancellationToken::new(), |_| {})
             .await
             .unwrap();
-        for prompt in ["Review the chapter", "continue"] {
-            let error = agent
-                .run(prompt, CancellationToken::new(), |_| {})
-                .await
-                .unwrap_err();
-            assert!(format!("{error:#}").contains("Length"), "{error:#}");
-        }
+        let error = agent
+            .run("Review the chapter", CancellationToken::new(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(error.is::<OutputLimit>(), "{error:#}");
+        assert_eq!(model.request_count(), 4);
         agent
             .run("continue but keep names", CancellationToken::new(), |_| {})
             .await
@@ -1253,7 +1314,7 @@ mod tests {
             model.clone().erase(),
             Context::default(),
         );
-        for prompt in ["First instruction", "Cut off edit", "Second instruction"] {
+        for prompt in ["First instruction", "Second instruction"] {
             assert!(
                 agent
                     .run(prompt, CancellationToken::new(), |_| {})
@@ -1279,7 +1340,6 @@ mod tests {
         let history = format!("{:?}", model.requests()[4].chat_history);
         for text in [
             "First instruction",
-            "Cut off edit",
             "Second instruction",
             "Third instruction",
             "Unfinished sentence",
@@ -1289,6 +1349,95 @@ mod tests {
         }
         assert!(!history.contains("ToolCall"), "{history}");
         assert_eq!(tools.session().lock().history().current, 1);
+    }
+
+    #[tokio::test]
+    async fn one_request_can_finish_across_a_cutoff_without_reusing_call_ids() {
+        let (_dir, tools, page) = project();
+        let model = model(vec![
+            call("1", "edit", add_block(page)),
+            capped(),
+            call("1", "get_page", json!({"page":page})),
+            vec![
+                MockStreamEvent::text("Finished."),
+                MockStreamEvent::FinalResponse(mock_final(
+                    Usage::default().input_tokens(800).output_tokens(30),
+                )),
+            ],
+        ]);
+        let mut agent = Agent::new(
+            tools.clone(),
+            Tools::toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let record = events.clone();
+        let answer = agent
+            .run("Letter this once", CancellationToken::new(), move |event| {
+                record.lock().unwrap().push(event)
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer, "Finished.");
+        assert_eq!(model.request_count(), 4);
+        let history = format!("{:?}", model.requests()[2].chat_history);
+        assert_eq!(history.matches("Letter this once").count(), 1);
+        assert_eq!(history.matches("Saved!").count(), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ToolStarted { call, .. } => Some(*call),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ContextUsed { tokens: Some(830) }))
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_continuation_is_bounded_and_stop_wins() {
+        for cancelled in [false, true] {
+            let (_dir, tools, _) = project();
+            let model = model(
+                (0..5)
+                    .map(|i| {
+                        vec![
+                            MockStreamEvent::text(format!("Part {i}")),
+                            MockStreamEvent::FinalResponse(Finish {
+                                reason: Some(FinishReason::Length),
+                                ..mock_final(Usage::default())
+                            }),
+                        ]
+                    })
+                    .collect(),
+            );
+            let mut agent = Agent::new(
+                tools.for_chat(Arc::default()),
+                Tools::panel_toolset(),
+                model.clone().erase(),
+                Context::default(),
+            );
+            let stop = CancellationToken::new();
+            let error = agent
+                .run("Review", stop.clone(), move |event| {
+                    if cancelled && matches!(event, Event::Continuing { .. }) {
+                        stop.cancel();
+                    }
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(error.is::<OutputLimit>(), !cancelled);
+            assert_eq!(model.request_count(), if cancelled { 1 } else { 5 });
+            assert!(format!("{:?}", agent.context().messages()).contains("Part 0"));
+        }
     }
 
     #[tokio::test]

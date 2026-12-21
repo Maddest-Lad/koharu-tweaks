@@ -17,6 +17,7 @@ import { queryClient, refresh } from './queries'
 
 /** The transcript is local to the project. Model context may be much shorter. */
 export type Part =
+  | { type: 'continuing'; attempt: number; limit: number }
   | { type: 'text'; text: string }
   | { type: 'revisited'; blocks: unknown }
   | { type: 'damaged' }
@@ -37,7 +38,9 @@ export type Turn =
       id: string
       role: 'assistant'
       parts: Part[]
-      state: 'running' | 'done' | 'failed' | 'cancelled' | 'repetition'
+      state: 'running' | 'done' | 'failed' | 'cancelled' | 'repetition' | 'output_limit'
+      tokens?: number | null
+      model?: string
       error?: string
     }
 
@@ -102,6 +105,10 @@ function settle(parts: Part[], at: number, interrupted = false): Part[] {
 function told(parts: Part[], event: Event, at: number): Part[] {
   const last = parts.at(-1)
   switch (event.type) {
+    case 'context_used':
+      return parts
+    case 'continuing':
+      return [...settle(parts, at, true), event]
     case 'text':
       return last?.type === 'text'
         ? [...parts.slice(0, -1), { ...last, text: last.text + event.delta }]
@@ -179,7 +186,7 @@ function append(turns: Turn[], { event, run, at }: Entry): Turn[] {
     return [
       ...turns,
       { id: run + '-user', role: 'user', text: event.prompt },
-      { id: run, role: 'assistant', parts: [], state: 'running' },
+      { id: run, role: 'assistant', parts: [], state: 'running', model: event.model },
     ]
   }
   if (event.type === 'damaged' && !turns.some((turn) => turn.id === run))
@@ -191,6 +198,7 @@ function append(turns: Turn[], { event, run, at }: Entry): Turn[] {
     if (turn.role !== 'assistant' || turn.id !== run) return turn
     if (event.type === 'damaged') return { ...turn, parts: [...turn.parts, { type: 'damaged' }] }
     if (event.type === 'event') {
+      if (event.event.type === 'context_used') return { ...turn, tokens: event.event.tokens }
       return { ...turn, parts: told(turn.parts, event.event, at) }
     }
     const parts = settle(turn.parts, at, true)
@@ -200,7 +208,8 @@ function append(turns: Turn[], { event, run, at }: Entry): Turn[] {
         parts.push({ type: 'text', text: event.answer })
       return { ...turn, parts, state: 'done' }
     }
-    if (event.type === 'repetition') return { ...turn, parts, state: 'repetition' }
+    if (event.type === 'repetition' || event.type === 'output_limit')
+      return { ...turn, parts, state: event.type }
     return event.type === 'stopped'
       ? { ...turn, parts, state: 'cancelled' }
       : { ...turn, parts, state: 'failed', error: event.error }

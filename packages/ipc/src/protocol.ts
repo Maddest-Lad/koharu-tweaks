@@ -44,6 +44,7 @@ export type AgentEvent =
   | { type: 'completed'; answer: string }
   | { type: 'failed'; error: string }
   | { type: 'repetition' }
+  | { type: 'output_limit' }
   | { type: 'damaged' }
   | { type: 'stopped' }
 
@@ -398,6 +399,8 @@ export type Error = string
 
 /**  What the agent panel shows while a run goes on. */
 export type Event =
+  | { type: 'continuing'; attempt: number; limit: number }
+  | { type: 'context_used'; tokens: number | null }
   | { type: 'text'; delta: string }
   | { type: 'reasoning'; delta: string }
   | { type: 'revisited'; blocks: Value }
@@ -1417,6 +1420,22 @@ export type Stroke = {
   width: number
 }
 
+export type StudioAction =
+  | { kind: 'load'; model: string; context: number | null }
+  | { kind: 'unload'; instance: string }
+
+export type StudioInstance = {
+  id: string
+  context: number | null
+}
+
+export type StudioModel = {
+  key: string
+  name: string
+  maximum: number | null
+  instances: StudioInstance[]
+}
+
 /**
  *  What a run works on. It runs every stage it's given on everything it
  *  names, replacing what's there, and never a stage it isn't given.
@@ -1703,6 +1722,14 @@ export const commands = {
     ),
   /** Koharu's own models, and each vendor's that has a key or a sign-in. */
   listModels: () => runner('list_models', (options) => invoke<Model[]>('list_models', {}, options)),
+  listStudioModels: () =>
+    runner('list_studio_models', (options) =>
+      invoke<StudioModel[]>('list_studio_models', {}, options),
+    ),
+  manageStudioModel: (action: StudioAction) =>
+    runner('manage_studio_model', (options) =>
+      invoke<null>('manage_studio_model', { action }, options),
+    ),
   /** Every vendor Koharu lists models from, in its order. */
   listVendors: () =>
     runner('list_vendors', (options) => invoke<Vendor[]>('list_vendors', {}, options)),

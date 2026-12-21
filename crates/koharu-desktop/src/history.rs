@@ -42,6 +42,7 @@ pub enum AgentEvent {
         error: String,
     },
     Repetition,
+    OutputLimit,
     Damaged,
     Stopped,
 }
@@ -551,7 +552,11 @@ impl History {
         };
         let task = match &entry.event {
             AgentEvent::Event {
-                event: Event::Text { .. } | Event::Reasoning { .. } | Event::ToolInput { .. },
+                event:
+                    Event::Text { .. }
+                    | Event::Reasoning { .. }
+                    | Event::ToolInput { .. }
+                    | Event::ContextUsed { .. },
             } => None,
             _ => {
                 let mut task = chat.task.lock();

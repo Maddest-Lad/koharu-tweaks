@@ -6,6 +6,7 @@ import { AgentPanel } from '@/components/editor/AgentPanel'
 import { closeConversation, receiveAgent, restoreConversation, useConversation } from '@/lib/agent'
 import { modelsKey, preferencesKey, projectKey, queryClient } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
+import translations from '@/public/locales/en-US/translation.json'
 import { commands, type Entry, type Transcript } from '@koharu/ipc/protocol'
 
 function snapshot(entries: Entry[] = []): Transcript {
@@ -35,9 +36,9 @@ const sent = entry(1, {
 })
 const partial = entry(2, { type: 'event', event: { type: 'text', delta: 'An incomplete answer' } })
 
-function show() {
+function show(model = 'new/local') {
   queryClient.setQueryData(modelsKey, [])
-  queryClient.setQueryData(preferencesKey, { agent: { model: 'new/local', reasoning: null } })
+  queryClient.setQueryData(preferencesKey, { agent: { model, reasoning: null } })
   return render(
     <QueryClientProvider client={queryClient}>
       <AgentPanel />
@@ -51,6 +52,86 @@ describe('Agent panel', () => {
     vi.spyOn(commands, 'getAgentProgress').mockResolvedValue(null)
   })
   afterEach(() => vi.restoreAllMocks())
+
+  it('restores automatic retries in one turn without reissuing the request or reusing a draft tool', async () => {
+    const send = vi.spyOn(commands, 'runAgent')
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(
+      snapshot([
+        sent,
+        partial,
+        entry(3, {
+          type: 'event',
+          event: { type: 'tool_input', tool: 'edit', part: 0, delta: '{' },
+        }),
+        entry(4, { type: 'event', event: { type: 'continuing', attempt: 1, limit: 4 } }),
+        entry(5, {
+          type: 'event',
+          event: { type: 'tool_started', tool: 'edit', call: 1, arguments: {} },
+        }),
+        entry(6, {
+          type: 'event',
+          event: { type: 'tool_finished', tool: 'edit', call: 1, result: {}, error: null },
+        }),
+        entry(7, { type: 'output_limit' }),
+      ]),
+    )
+    await restoreConversation()
+    show()
+    expect(useConversation.getState().turns).toMatchObject([
+      { role: 'user' },
+      {
+        state: 'output_limit',
+        parts: [
+          { type: 'text' },
+          { call: -1, state: 'cancelled' },
+          { type: 'continuing' },
+          { call: 1, state: 'done' },
+        ],
+      },
+    ])
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('inserts a preset alongside a draft without sending', async () => {
+    const send = vi.spyOn(commands, 'runAgent')
+    useConversation.setState({ prompt: 'Please keep the names.' })
+    show()
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.presets }))
+    fireEvent.click(await screen.findByRole('button', { name: translations.agent.polish }))
+    expect(screen.getByRole('textbox')).toHaveValue(
+      'Please keep the names.\n\n' + translations.agent.prompts.polish,
+    )
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('uses the loaded window and last call instead of accumulating usage or unloading by model key', async () => {
+    const model = 'lmstudio/owner/key'
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue({
+      ...snapshot([
+        entry(1, { type: 'sent', prompt: 'Inspect', model, selection }),
+        entry(2, { type: 'event', event: { type: 'context_used', tokens: 1024 } }),
+        entry(3, { type: 'event', event: { type: 'context_used', tokens: 2048 } }),
+        entry(4, { type: 'completed', answer: 'Done' }),
+      ]),
+      model,
+    })
+    vi.spyOn(commands, 'listStudioModels').mockResolvedValue([
+      {
+        key: 'owner/key',
+        name: 'Test',
+        maximum: 65536,
+        instances: [{ id: 'custom', context: 8192 }],
+      },
+    ])
+    const manage = vi.spyOn(commands, 'manageStudioModel').mockResolvedValue(null)
+    await restoreConversation()
+    useKoharuStore.setState({ panel: 'agent' })
+    show(model)
+    fireEvent.click(await screen.findByText(/25%/))
+    expect(manage).not.toHaveBeenCalled()
+    fireEvent.click(await screen.findByRole('button', { name: translations.agent.unload }))
+    await waitFor(() => expect(manage).toHaveBeenCalledWith({ kind: 'unload', instance: 'custom' }))
+  })
 
   it('restores partial text offline and leaves the old chat intact if New Chat fails', async () => {
     vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(snapshot([sent, partial]))

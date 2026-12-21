@@ -6,7 +6,7 @@ mod chatgpt;
 mod copilot;
 mod grok;
 mod http;
-mod lm_studio;
+pub mod lm_studio;
 pub(crate) mod openai_compatible;
 
 use std::{collections::BTreeMap, num::NonZeroU32};
@@ -229,7 +229,7 @@ pub(crate) async fn connect(vendor: &str, id: &str) -> Result<DynModel<Completio
     match vendor {
         grok::PROVIDER_NAME => return grok::connect(id, base_url(vendor)?).await,
         antigravity::PROVIDER_NAME => return antigravity::connect(id),
-        lm_studio::PROVIDER_NAME => return lm_studio::connect(id, base_url(vendor)?).await,
+        lm_studio::PROVIDER_NAME => return lm_studio::connect(id).await,
         openai_compatible::PROVIDER_NAME => {
             return openai_compatible::connect(id, base_url(vendor)?, context_window(vendor)?)
                 .await;
@@ -335,7 +335,7 @@ pub(crate) async fn models(vendor: &str) -> Result<Vec<ModelSpec>> {
         chatgpt::PROVIDER_NAME => return chatgpt::models(&reqwest()?).await,
         grok::PROVIDER_NAME => return grok::models(base_url(vendor)?).await,
         antigravity::PROVIDER_NAME => return antigravity::models().await,
-        lm_studio::PROVIDER_NAME => return lm_studio::models(base_url(vendor)?).await,
+        lm_studio::PROVIDER_NAME => return lm_studio::models().await,
         openai_compatible::PROVIDER_NAME => {
             return openai_compatible::models(base_url(vendor)?, context_window(vendor)?).await;
         }

@@ -22,6 +22,28 @@
     "waitingForConnection": "Waiting for the connection…"
   },
   "agent": {
+    "presets": "Presets",
+    "insertPreset": "Insert an editable English prompt",
+    "polish": "Polish English dialogue",
+    "bubbles": "Fit text in bubbles",
+    "lettering": "Match lettering styles",
+    "panels": "Check panel reading order",
+    "cleanup": "Inspect artwork cleanup",
+    "continuing": "Output limit reached · continuing {{attempt}}/{{limit}}",
+    "outputLimit": "Paused at the output limit. Send “continue” or narrow the task.",
+    "refresh": "Refresh models",
+    "maximum": "Model maximum",
+    "lastUsage": "Last request · tokens",
+    "load": "Load",
+    "unload": "Unload",
+    "studioUnavailable": "Model unavailable. Check the LM Studio server and refresh.",
+    "prompts": {
+      "polish": "Act as a professional manga localization editor and English dialogue writer. This chapter has already been translated into English using Index-Translate 35B A3B. Polish the entire chapter into natural, idiomatic, elegant English that reads like a professionally localized manga. The original source is authoritative. The English is your working draft.\n\nRead the chapter in order before editing. Use get_project with chapter scope, then get_texts with {} and follow each next cursor until null. Establish who is speaking, relationships, recurring terms and scene transitions. Read split sentences across adjacent bubbles and page turns. Use view only when speaker, artwork, timing or OCR is ambiguous.\n\nEdit for meaning, voice and rhythm\n• Correct mistranslations, pronouns, grammar and stiff literal phrasing. Preserve implication, ambiguity, emotional subtext, comic timing and the intensity of the original. Render idioms by their intended effect.\n• Give each character a consistent voice suited to age, personality, status and relationship. Use contractions, fragments and silence where natural. Preserve deliberate awkwardness, stutters, pauses, crude language and shifts in formality.\n• Keep names, titles, honorifics, cultural references and established terminology consistent. Preserve profanity, sexual content and violence at their original intensity. Avoid invented details, explanations, trendy slang, embellishment and censorship.\n• Keep lines concise enough to fit their bubbles. Respect intentional breaks, emphasis and punctuation. Keep text in its own bubble. Leave art, layout, standalone lettering and sound effects untouched.\n• Read the result aloud mentally. Would this character say it? Does it carry the same intent and flow into the next line? Keep good wording unchanged.\n\nWork through roughly five pages at a time. Apply improvements directly with edit in small batches, changing only existing translations. Respect manual corrections and reread changed blocks before deciding. Skip pending translations, revisit when released and flag missing or uncertain text without guessing. Leave all background jobs alone. Use mark_reviewed for completed ranges even when no edits were needed. Resume from remaining pages after interruptions, keeping confirmed edits and earlier decisions.\n\nFinish with a consistency pass. Work without a running commentary. Report pages reviewed, the number of revised blocks, important choices and any unresolved issues with page and block references.",
+      "bubbles": "Fit the lettering in the selected bubbles, or the active page if nothing is selected. Inspect the rendered page and layer geometry. Correct clipping, uneven padding, stranded words, awkward wrapping and off-center text with minimal adjustments to text bounds, alignment and font size. Keep each block inside its original balloon and clear of tails and artwork. Preserve every word, punctuation mark, emphasis and intentional style difference. Check the rendered result after edits and flag any fit that requires rewriting. If visual evidence is unavailable, report what needs inspection and leave uncertain blocks alone.",
+      "lettering": "Check typography on the selected pages or the current page. Compare dialogue, thoughts, narration, shouts and whispers separately. Identify the established font, size, spacing, stroke, color and alignment for each role. Correct only clear outliers using existing styles and small batches of reversible edits. Preserve intentional effects, wording, artwork and positions. Verify the rendered pages and summarize exceptions by page and block.",
+      "panels": "Audit reading order on the selected pages or the current page. Use the original and rendered views to infer reading direction, panel boundaries, gutters, speech tails, speaker order and page-turn reveals. Walk the eye path through each panel. Flag ambiguous sequences, crossed tails, disconnected replies, overlaps and lettering that hides a visual cue. Give a compact ordered list of block references per panel, followed by the smallest useful layout fixes. This is an inspection only. Leave the project unchanged.",
+      "cleanup": "Inspect the selected pages or the current page at lettering and artwork boundaries. Compare the original scan with the rendered page. Look for old text fragments, white halos, damaged outlines, broken screentones, missing punctuation, erased art and lost sound effects. Distinguish intentional hand lettering from residue. Report only visible problems, with page and block references, severity and a specific cleanup suggestion. Do not edit, translate, inpaint or start processing jobs."
+    },
     "cancel": "Cancel",
     "cancelled": "Paused. You can continue here.",
     "changed": "Reread needed",
