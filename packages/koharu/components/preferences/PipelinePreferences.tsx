@@ -24,6 +24,7 @@ import type {
   TranslatorConfig,
 } from '@koharu/ipc/protocol'
 import { Badge } from '@koharu/ui/components/badge'
+import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
   CollapsibleContent,
@@ -360,6 +361,14 @@ function TranslatorOptions({
         <TextBox
           label={t('settings.pipeline.translator.instructions')}
           value={value.instructions ?? ''}
+          preset={
+            (value.target ?? 'en').split('-')[0] === 'en'
+              ? {
+                  label: t('settings.pipeline.translator.insertManga'),
+                  text: t('settings.pipeline.translator.mangaInstructions', { lng: 'en-US' }),
+                }
+              : undefined
+          }
           onChange={(instructions) => onChange({ ...value, instructions })}
         />
       </PreferenceRow>
@@ -373,10 +382,12 @@ function TranslatorOptions({
 function TextBox({
   label,
   value,
+  preset,
   onChange,
 }: {
   label: string
   value: string
+  preset?: { label: string; text: string }
   onChange: (value: string) => void
 }) {
   const [draft, setDraft] = useState(value)
@@ -385,15 +396,29 @@ function TextBox({
     setDraft(value)
   }, [value])
 
+  const update = (next: string) => {
+    setDraft(next)
+    onChange(next)
+  }
   return (
-    <Textarea
-      aria-label={label}
-      value={draft}
-      className='min-h-28 resize-none text-[12px] leading-5'
-      onChange={(event) => {
-        setDraft(event.currentTarget.value)
-        onChange(event.currentTarget.value)
-      }}
-    />
+    <>
+      <Textarea
+        aria-label={label}
+        value={draft}
+        className='min-h-28 resize-none text-[12px] leading-5'
+        onChange={(event) => update(event.currentTarget.value)}
+      />
+      {preset && !draft && (
+        <Button
+          type='button'
+          variant='outline'
+          size='sm'
+          className='mt-2 h-auto max-w-full py-1 text-[11px] whitespace-normal'
+          onClick={() => update(preset.text)}
+        >
+          {preset.label}
+        </Button>
+      )}
+    </>
   )
 }

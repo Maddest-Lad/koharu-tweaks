@@ -30,6 +30,7 @@ function entry(seq: number, event: Entry['event'], run = 'one'): Entry {
 const selection = { page: 'p12', pages: ['p12'], layers: ['a', 'b', 'c'] }
 const sent = entry(1, {
   type: 'sent',
+  workflow: null,
   selection,
   prompt: 'Translate the chapter',
   model: 'old/local',
@@ -142,7 +143,8 @@ describe('Agent panel', () => {
 
   it('inserts a preset alongside a draft without sending', async () => {
     const send = vi.spyOn(commands, 'runAgent')
-    useConversation.setState({ prompt: 'Please keep the names.' })
+    send.mockResolvedValue({ run: 'one', edited: null })
+    useConversation.setState({ session: 'open', prompt: 'Please keep the names.' })
     show()
     fireEvent.click(screen.getByRole('button', { name: translations.agent.presets }))
     fireEvent.click(await screen.findByRole('button', { name: translations.agent.polish }))
@@ -150,13 +152,112 @@ describe('Agent panel', () => {
       'Please keep the names.\n\n' + translations.agent.prompts.polish,
     )
     expect(send).not.toHaveBeenCalled()
+    const input = screen.getByRole('textbox')
+    fireEvent.change(input, { target: { value: 'My edited prompt' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith('open', 'My edited prompt', 'new/local', {
+        message: { selection: expect.anything(), workflow: { fluency: { direct_model: null } } },
+      }),
+    )
+    expect(useConversation.getState().workflow).toBeNull()
+  })
+
+  it('keeps editorial decisions separate from pending translations and queues a stage change only on send', async () => {
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(
+      snapshot([sent, entry(2, { type: 'review_paused' })]),
+    )
+    vi.mocked(commands.getAgentProgress).mockResolvedValue({
+      total: 4,
+      delivered: 3,
+      reviewed: [[1, 2]],
+      remaining: [[3, 4]],
+      confirmed: ['b1'],
+      deferred: ['b4'],
+      changed: [],
+      issues: {},
+      editorial: {
+        stage: 'editorial',
+        direct_model: null,
+        batch: [3, 4],
+        decisions: [
+          {
+            page: 'p2',
+            block: 'b2',
+            question: 'Which title?',
+            candidate: 'Captain',
+            resolution: null,
+          },
+        ],
+      },
+    })
+    const send = vi.spyOn(commands, 'runAgent').mockResolvedValue({ run: 'next', edited: null })
+    await restoreConversation()
+    show()
+    expect(screen.getByText(translations.agent.reviewPaused)).toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button', { name: /2\s*\/\s*4/ }))
+    expect(await screen.findByText('Which title?')).toBeInTheDocument()
+    expect(screen.getByText('b4')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.presets }))
+    fireEvent.click(await screen.findByRole('button', { name: translations.agent.polish }))
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.fluency }))
+    expect(useConversation.getState().workflow).toBeNull()
+    expect(
+      screen.getByRole('combobox', { name: translations.agent.reviewStage }),
+    ).toHaveTextContent(translations.agent.editorial)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '' } })
+    fireEvent.click(screen.getByRole('combobox', { name: translations.agent.reviewStage }))
+    const option = await screen.findByRole('option', { name: translations.agent.reconciliation })
+    fireEvent.pointerDown(option, { pointerType: 'mouse' })
+    fireEvent.click(option)
+    expect(screen.getByRole('textbox')).toHaveValue(translations.agent.resumeStage)
+    expect(send).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.send }))
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith('open', translations.agent.resumeStage, 'new/local', {
+        message: {
+          selection: expect.anything(),
+          workflow: { resume: { stage: 'reconciliation', direct_model: null } },
+        },
+      }),
+    )
+  })
+
+  it('inherits Agent reasoning and can turn it off for just this review without changing preferences', async () => {
+    const model = 'lmstudio/alias'
+    vi.spyOn(commands, 'listStudioModels').mockResolvedValue([
+      {
+        key: 'owner/model',
+        name: 'Switchable',
+        maximum: 65536,
+        reasoning_switch: true,
+        instances: [{ id: 'alias', context: 8192 }],
+      },
+    ])
+    useKoharuStore.setState({ panel: 'agent' })
+    useConversation.setState({ session: 'open' })
+    show(model)
+    await screen.findByText('Switchable')
+    fireEvent.click(screen.getByRole('button', { name: translations.agent.presets }))
+    fireEvent.click(await screen.findByRole('button', { name: translations.agent.polish }))
+    expect(useConversation.getState().workflow).toEqual({ fluency: { direct_model: null } })
+    const picker = screen.getByRole('combobox', { name: translations.agent.reasoning })
+    expect(picker).toHaveTextContent(translations.agent.inheritReasoning)
+    fireEvent.click(picker)
+    const option = await screen.findByRole('option', { name: translations.agent.offForReview })
+    fireEvent.pointerDown(option, { pointerType: 'mouse' })
+    fireEvent.click(option)
+    expect(useConversation.getState().workflow).toEqual({ fluency: { direct_model: model } })
+    expect(queryClient.getQueryData(preferencesKey)).toMatchObject({
+      agent: { model, reasoning: null },
+    })
   })
 
   it('uses the loaded window and last call instead of accumulating usage or unloading by model key', async () => {
-    const model = 'lmstudio/owner/key'
+    const model = 'lmstudio/custom'
     vi.spyOn(commands, 'getAgentHistory').mockResolvedValue({
       ...snapshot([
-        entry(1, { type: 'sent', prompt: 'Inspect', model, selection }),
+        entry(1, { type: 'sent', workflow: null, prompt: 'Inspect', model, selection }),
         entry(2, { type: 'event', event: { type: 'context_used', tokens: 1024 } }),
         entry(3, { type: 'event', event: { type: 'context_used', tokens: 2048 } }),
         entry(4, { type: 'completed', answer: 'Done' }),
@@ -168,7 +269,11 @@ describe('Agent panel', () => {
         key: 'owner/key',
         name: 'Test',
         maximum: 65536,
-        instances: [{ id: 'custom', context: 8192 }],
+        reasoning_switch: true,
+        instances: [
+          { id: 'other', context: 65536 },
+          { id: 'custom', context: 8192 },
+        ],
       },
     ])
     const manage = vi.spyOn(commands, 'manageStudioModel').mockResolvedValue(null)
@@ -176,9 +281,10 @@ describe('Agent panel', () => {
     useKoharuStore.setState({ panel: 'agent' })
     show(model)
     fireEvent.click(await screen.findByText('25%'))
+    expect(screen.getByRole('button', { name: translations.agent.model })).toHaveTextContent('Test')
     expect(await screen.findByText(/2,048 \/ 8,192 \(25%\)/)).toBeVisible()
     expect(manage).not.toHaveBeenCalled()
-    fireEvent.click(await screen.findByRole('button', { name: translations.agent.unload }))
+    fireEvent.click((await screen.findAllByRole('button', { name: translations.agent.unload }))[1])
     await waitFor(() => expect(manage).toHaveBeenCalledWith({ kind: 'unload', instance: 'custom' }))
   })
 
@@ -267,7 +373,13 @@ describe('Agent panel', () => {
       ...snapshot([
         entry(
           1,
-          { type: 'sent', selection, model: 'new/local', prompt: 'Just check names' },
+          {
+            type: 'sent',
+            workflow: null,
+            selection,
+            model: 'new/local',
+            prompt: 'Just check names',
+          },
           'replacement',
         ),
       ]),
@@ -320,7 +432,7 @@ describe('Agent panel', () => {
           ...snapshot([
             entry(
               1,
-              { type: 'sent', selection, prompt: 'Retry this', model: 'new/local' },
+              { type: 'sent', workflow: null, selection, prompt: 'Retry this', model: 'new/local' },
               'replacement',
             ),
           ]),
@@ -377,6 +489,7 @@ describe('Agent panel', () => {
     vi.mocked(commands.getAgentProgress).mockResolvedValueOnce({
       total: 60,
       delivered: 59,
+      editorial: null,
       reviewed: [
         [1, 7],
         [9, 15],
@@ -433,7 +546,9 @@ describe('Agent panel', () => {
     first.resolve({ run: 'one', edited: null })
     await waitFor(() => expect(stop).toHaveBeenCalledWith('open', 'one'))
     await waitFor(() =>
-      expect(send).toHaveBeenLastCalledWith('open', 'Keep the names', 'new/local', { selection }),
+      expect(send).toHaveBeenLastCalledWith('open', 'Keep the names', 'new/local', {
+        message: { selection, workflow: null },
+      }),
     )
     const started = (call: number) =>
       entry(call + 1, {
@@ -453,7 +568,7 @@ describe('Agent panel', () => {
       })
     const redirect = entry(
       4,
-      { type: 'sent', selection, prompt: 'Keep the names', model: 'new/local' },
+      { type: 'sent', workflow: null, selection, prompt: 'Keep the names', model: 'new/local' },
       'two',
     )
     act(() => {

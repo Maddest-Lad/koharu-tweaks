@@ -32,7 +32,7 @@ import {
 import { modelName, REASONING, vendorOf } from '@/lib/models'
 import { agentSelection, useModels, usePreferences, useSavePreferences } from '@/lib/queries'
 import { useKoharuStore } from '@/lib/store'
-import { type AgentConfig, type ReviewProgress } from '@koharu/ipc/protocol'
+import { type AgentConfig, type ReviewProgress, type ReviewStage } from '@koharu/ipc/protocol'
 import { Button } from '@koharu/ui/components/button'
 import {
   Collapsible,
@@ -46,7 +46,7 @@ import { Textarea } from '@koharu/ui/components/textarea'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@koharu/ui/components/tooltip'
 import { cn } from '@koharu/ui/lib/utils'
 
-import { AgentPresets, StudioControls, studioActionKey } from './AgentControls'
+import { AgentPresets, StudioControls, studioActionKey, useStudioModel } from './AgentControls'
 
 /** The in-app agent's conversation about the open project, as Claude Desktop and Codex lay a chat
  * out: the user's messages in bubbles, the agent's replies as plain text with its thinking and
@@ -57,6 +57,7 @@ export function AgentPanel() {
     turns,
     editing,
     prompt,
+    workflow,
     session,
     chats,
     id,
@@ -69,6 +70,7 @@ export function AgentPanel() {
   } = useConversation()
   const changingModel = useIsMutating({ mutationKey: studioActionKey }) > 0
   const progress = useAgentProgress(session).data
+  const stage = progress?.editorial?.stage
   const [history, setHistory] = useState(false)
   const shown = useKoharuStore((state) => state.panel === 'agent')
   const [choosing, setChoosing] = useState(false)
@@ -78,6 +80,10 @@ export function AgentPanel() {
   const busy = !!running || submitting > 0
   const models = (useModels().data ?? []).filter((model) => model.tools)
   const preferences = usePreferences().data
+  const model = preferences?.agent.model ?? null
+  const studio = !!model && vendorOf(model) === 'lmstudio'
+  const studioInfo = useStudioModel(studio && shown ? model : null, busy || changingModel)
+  const selectedName = studioInfo.model?.name ?? modelName(models, model)
   const save = useSavePreferences()
   const list = useRef<HTMLDivElement>(null)
   const editor = useRef<HTMLTextAreaElement>(null)
@@ -119,8 +125,15 @@ export function AgentPanel() {
   }
 
   const config = preferences.agent
-  const model = config.model ?? null
-  const studio = model && vendorOf(model) === 'lmstudio'
+  const starting =
+    workflow && typeof workflow === 'object' && 'fluency' in workflow ? workflow.fluency : null
+  const resume =
+    workflow && typeof workflow === 'object' && 'resume' in workflow ? workflow.resume : null
+  const review = starting ?? resume ?? (workflow === 'general' ? null : progress?.editorial)
+  const direct = review?.direct_model ?? null
+  const switchable = !!studioInfo.model?.reasoning_switch
+  const localChoice =
+    !!model && !!review && (direct === model || (switchable && config.reasoning !== 'off'))
   const canSend =
     !!model &&
     !!session &&
@@ -287,12 +300,65 @@ export function AgentPanel() {
           </p>
         )}
         <div className='rounded-2xl border border-input bg-background p-2 shadow-xs transition-colors focus-within:border-ring'>
+          {(starting || stage) && (
+            <div className='mb-1 flex min-w-0 items-center justify-between gap-2 border-b px-1 pb-1 text-[11px]'>
+              <span className='truncate text-muted-foreground'>
+                {t(workflow ? 'agent.onSend' : 'agent.reviewStage')}
+              </span>
+              {starting ? (
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='ghost'
+                  className='h-6 min-w-0 text-[11px]'
+                  disabled={!!editing}
+                  onClick={() => useConversation.setState({ workflow: null })}
+                >
+                  <span className='truncate'>{t('agent.fluency')}</span>
+                  <X className='size-3 shrink-0' />
+                </Button>
+              ) : (
+                <Choice<ReviewStage | 'general'>
+                  size='sm'
+                  side='top'
+                  label={t('agent.reviewStage')}
+                  value={workflow === 'general' ? workflow : (resume?.stage ?? stage ?? '')}
+                  choices={{
+                    editorial: t('agent.editorial'),
+                    reconciliation: t('agent.reconciliation'),
+                    final: t('agent.final'),
+                    general: t('agent.general'),
+                  }}
+                  className={cn(picker, 'max-w-[68%]')}
+                  disabled={!!editing || recovery === 'read_only'}
+                  onChange={(next) => {
+                    const current = progress?.editorial?.direct_model ?? null
+                    const override = resume ? resume.direct_model : current
+                    useConversation.setState({
+                      workflow:
+                        next === 'general'
+                          ? next
+                          : next === stage && override === current
+                            ? null
+                            : {
+                                resume: {
+                                  stage: next === stage ? null : next,
+                                  direct_model: override,
+                                },
+                              },
+                      prompt: !prompt && next !== 'general' ? t('agent.resumeStage') : prompt,
+                    })
+                  }}
+                />
+              )}
+            </div>
+          )}
           <div className='mb-1 flex min-w-0 items-center justify-between gap-1'>
             <AgentPresets disabled={!!editing || recovery === 'read_only'} />
             {studio && shown && (
               <StudioControls
                 key={model}
-                reference={model}
+                data={studioInfo}
                 busy={busy || changingModel}
                 tokens={usage?.role === 'assistant' && usage.model === model ? usage.tokens : null}
               />
@@ -305,7 +371,12 @@ export function AgentPanel() {
             aria-label={t('agent.message')}
             placeholder={t('agent.placeholder')}
             className='max-h-40 min-h-10 resize-none border-0 bg-transparent px-1 py-0.5 text-xs leading-5 shadow-none focus-visible:ring-0 dark:bg-transparent'
-            onChange={(event) => useConversation.setState({ prompt: event.target.value })}
+            onChange={(event) =>
+              useConversation.setState({
+                prompt: event.target.value,
+                workflow: event.target.value.trim() ? workflow : null,
+              })
+            }
             onKeyDown={(event) => {
               if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing) return
               event.preventDefault()
@@ -317,15 +388,13 @@ export function AgentPanel() {
               <PopoverTrigger
                 type='button'
                 aria-label={t('agent.model')}
-                title={model ? modelName(models, model) : undefined}
+                title={selectedName || undefined}
                 className={cn(
                   'flex items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/40 data-open:bg-muted data-open:text-foreground',
                   picker,
                 )}
               >
-                <span className='truncate'>
-                  {(model && modelName(models, model)) || t('inference.noModel')}
-                </span>
+                <span className='truncate'>{selectedName || t('inference.noModel')}</span>
                 <ChevronDown className='size-3.5 shrink-0' />
               </PopoverTrigger>
               <PopoverContent
@@ -347,19 +416,39 @@ export function AgentPanel() {
             <Choice
               size='sm'
               side='top'
-              value={config.reasoning ?? 'default'}
-              choices={Object.fromEntries([
-                ['default', t('inference.providerDefault')],
-                ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
-              ])}
+              value={
+                localChoice
+                  ? direct === model
+                    ? 'direct'
+                    : 'inherit'
+                  : (config.reasoning ?? 'default')
+              }
+              disabled={localChoice && !!editing}
+              choices={
+                localChoice
+                  ? { direct: t('agent.offForReview'), inherit: t('agent.inheritReasoning') }
+                  : Object.fromEntries([
+                      ['default', t('inference.providerDefault')],
+                      ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
+                    ])
+              }
               label={t('agent.reasoning')}
               className={cn(
                 picker,
                 '*:data-[slot=select-value]:block *:data-[slot=select-value]:truncate',
               )}
-              onChange={(reasoning) =>
-                saveConfig({ ...config, reasoning: reasoning === 'default' ? null : reasoning })
-              }
+              onChange={(reasoning) => {
+                if (!localChoice) {
+                  saveConfig({ ...config, reasoning: reasoning === 'default' ? null : reasoning })
+                  return
+                }
+                const direct_model = reasoning === 'direct' ? model : null
+                useConversation.setState({
+                  workflow: starting
+                    ? { fluency: { direct_model } }
+                    : { resume: { stage: resume?.stage ?? null, direct_model } },
+                })
+              }}
             />
             <div className='ml-auto flex items-center gap-1'>
               <Popover open={history} onOpenChange={setHistory}>
@@ -484,10 +573,13 @@ export function AgentPanel() {
 function Progress({ progress }: { progress: ReviewProgress }) {
   const { t } = useTranslation()
   const { total, delivered, reviewed, remaining, confirmed, deferred, issues, changed } = progress
+  const decisions = progress.editorial?.decisions ?? []
+  const open = decisions.filter((q) => !q.resolution || q.resolution === 'needs_review')
   const count = reviewed.reduce((sum, [from, to]) => sum + to - from + 1, 0)
   const ranges = (pages: ReviewProgress['reviewed']) =>
     pages.map(([from, to]) => (from === to ? String(from) : `${from}–${to}`)).join(', ')
   const details = [
+    [t('agent.reviewBatch'), progress.editorial?.batch && ranges([progress.editorial.batch])],
     [t('agent.reviewed'), ranges(reviewed)],
     [t('agent.remaining'), ranges(remaining)],
     [t('agent.confirmed'), confirmed.join(', ')],
@@ -513,8 +605,16 @@ function Progress({ progress }: { progress: ReviewProgress }) {
               style={{ width: `${total ? (count / total) * 100 : 0}%` }}
             />
           </span>
-          {(deferred.length > 0 || changed.length > 0 || Object.keys(issues).length > 0) && (
+          {(open.length > 0 ||
+            deferred.length > 0 ||
+            changed.length > 0 ||
+            Object.keys(issues).length > 0) && (
             <span className='flex flex-wrap gap-x-3'>
+              {open.length > 0 && (
+                <span>
+                  {t('agent.questions')} {open.length}
+                </span>
+              )}
               {deferred.length > 0 && (
                 <span>
                   {t('agent.deferred')} {deferred.length}
@@ -535,7 +635,7 @@ function Progress({ progress }: { progress: ReviewProgress }) {
         </span>
         <ChevronRight className='size-3 shrink-0 group-data-[panel-open]:rotate-90' />
       </CollapsibleTrigger>
-      <CollapsibleContent className='max-h-32 overflow-y-auto px-1 pt-1 select-text'>
+      <CollapsibleContent className='max-h-[min(14rem,32vh)] overflow-y-auto px-1 pt-1 select-text'>
         <dl>
           {details.map(
             ([label, value]) =>
@@ -552,6 +652,22 @@ function Progress({ progress }: { progress: ReviewProgress }) {
               ),
           )}
         </dl>
+        {decisions.map((q) => (
+          <div key={q.block} className='mt-1 border-t pt-1 wrap-anywhere'>
+            <div className='flex flex-wrap justify-between gap-x-2'>
+              <span dir='ltr'>
+                {q.page} · {q.block}
+              </span>
+              <span>{t(`agent.${q.resolution ?? 'pendingDecision'}`)}</span>
+            </div>
+            <p className='text-foreground'>{q.question}</p>
+            {q.candidate && (
+              <p>
+                {t('agent.candidate')} · {q.candidate}
+              </p>
+            )}
+          </div>
+        ))}
       </CollapsibleContent>
     </Collapsible>
   )
@@ -648,6 +764,11 @@ const AssistantTurn = memo(function AssistantTurn({
       {turn.state === 'output_limit' && (
         <p role='status' className='text-[11px] leading-4 text-muted-foreground'>
           {t('agent.outputLimit')}
+        </p>
+      )}
+      {turn.state === 'review_paused' && (
+        <p role='status' className='text-[11px] leading-4 text-muted-foreground'>
+          {t('agent.reviewPaused')}
         </p>
       )}
       {turn.state === 'repetition' && (

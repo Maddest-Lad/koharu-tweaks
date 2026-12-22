@@ -6,7 +6,7 @@ use std::{slice, sync::Arc};
 use anyhow::{Context as _, Result};
 use rig_core::{
     catalog::ModelSpec,
-    completion::{Message, Usage},
+    completion::{Message, Reasoning, Usage},
     conversation::Conversation,
     driver::DynModel,
     operation::Completion,
@@ -55,7 +55,12 @@ impl Context {
     /// reserve free. A model with no known limit is never over; [`Self::compact`]
     /// answers its refusal. As in rig's own agent, a summary that fails leaves
     /// the conversation as it was.
-    pub async fn fit(&mut self, model: &DynModel<Completion>, next: &Message) {
+    pub async fn fit(
+        &mut self,
+        model: &DynModel<Completion>,
+        next: &Message,
+        reasoning: Option<Reasoning>,
+    ) {
         let Some(spec) = model.spec() else {
             return;
         };
@@ -63,17 +68,21 @@ impl Context {
         let over = spec
             .input_limit()
             .is_some_and(|limit| compaction(spec).should_compact(tokens, limit.into()));
-        if over && let Err(error) = self.compact_with(model, spec, false).await {
+        if over && let Err(error) = self.compact_with(model, spec, false, reasoning).await {
             tracing::warn!("{error:#}");
         }
     }
 
     /// Compacts now, because the model refused the request as too long.
-    pub async fn compact(&mut self, model: &DynModel<Completion>) -> Result<()> {
+    pub async fn compact(
+        &mut self,
+        model: &DynModel<Completion>,
+        reasoning: Option<Reasoning>,
+    ) -> Result<()> {
         let spec = model
             .spec()
             .context("the model says nothing of its limits")?;
-        self.compact_with(model, spec, true).await
+        self.compact_with(model, spec, true, reasoning).await
     }
 
     /// Summarizes older messages, or, for a model whose spec says it only
@@ -83,6 +92,7 @@ impl Context {
         model: &DynModel<Completion>,
         spec: &ModelSpec,
         refused: bool,
+        reasoning: Option<Reasoning>,
     ) -> Result<()> {
         let keep = self.keep(spec, refused);
         if spec.details.kind.as_deref() == Some(TRANSLATION) {
@@ -92,7 +102,7 @@ impl Context {
         let Some(plan) = prepare_compaction(&self.conversation, keep, refused) else {
             return Ok(());
         };
-        let summary = summarize(&plan, model, spec)
+        let summary = summarize(&plan, model, spec, reasoning)
             .await
             .context("couldn't summarize the conversation")?;
         if apply_summary(&mut self.conversation, &plan.replaces, &summary).is_some() {
@@ -163,6 +173,7 @@ async fn summarize(
     plan: &CompactionPreparation,
     model: &DynModel<Completion>,
     spec: &ModelSpec,
+    reasoning: Option<Reasoning>,
 ) -> Result<SummaryState> {
     let older: Vec<_> = plan
         .to_summarize
@@ -171,7 +182,7 @@ async fn summarize(
         .cloned()
         .collect();
     let previous = plan.previous.as_ref();
-    let request = summary_request(&older, (previous, ""), spec, None, None)?;
+    let request = summary_request(&older, (previous, ""), spec, reasoning, None)?;
     let response = model.stream(request)?.finish().await?;
     Ok(SummaryState {
         summary: summary_text(&response, "the summary")?,
@@ -224,7 +235,9 @@ mod tests {
         let script = scripted(Some(&FUNCTION_TAGS), 8192, Vec::new());
         let mut context = Context::default();
         context.record([(vec![Message::user("Hi.")], usage(10))]);
-        context.fit(&script.model, &Message::user("Go on.")).await;
+        context
+            .fit(&script.model, &Message::user("Go on."), None)
+            .await;
         assert_eq!(context.messages().len(), 1);
     }
 
@@ -233,7 +246,9 @@ mod tests {
         let script = scripted(Some(&FUNCTION_TAGS), 4000, vec![Ok("The story so far.")]);
         let mut context = Context::default();
         context.record([(turns(40, &"x".repeat(1000)), Usage::default())]);
-        context.fit(&script.model, &Message::user("Go on.")).await;
+        context
+            .fit(&script.model, &Message::user("Go on."), None)
+            .await;
         assert!(context.messages().len() < 80);
         let Message::User { content } = &*context.messages()[0] else {
             panic!("a summary");
@@ -249,7 +264,9 @@ mod tests {
         let script = scripted(Some(&FUNCTION_TAGS), 32_768, vec![Ok("これまでの話。")]);
         let mut context = Context::default();
         context.record([(turns(42, &"あ".repeat(300)), usage(25_200))]);
-        context.fit(&script.model, &Message::user("次。")).await;
+        context
+            .fit(&script.model, &Message::user("次。"), None)
+            .await;
         assert!(
             context.messages().len() < 40,
             "{}",
@@ -262,7 +279,9 @@ mod tests {
         let script = scripted(Some(&FUNCTION_TAGS), 4000, vec![Ok(" ")]);
         let mut context = Context::default();
         context.record([(turns(40, &"x".repeat(1000)), Usage::default())]);
-        context.fit(&script.model, &Message::user("Go on.")).await;
+        context
+            .fit(&script.model, &Message::user("Go on."), None)
+            .await;
         assert_eq!(context.messages().len(), 80);
     }
 
@@ -272,7 +291,9 @@ mod tests {
         let script = scripted_kind(Some(&FUNCTION_TAGS), Some(TRANSLATION), 4000, Vec::new());
         let mut context = Context::default();
         context.record([(turns(40, &"x".repeat(1000)), Usage::default())]);
-        context.fit(&script.model, &Message::user("Go on.")).await;
+        context
+            .fit(&script.model, &Message::user("Go on."), None)
+            .await;
         // The newest pages stay whole, each turn with its reply.
         let kept = context.messages();
         assert!(kept.len() < 80 && kept.len() % 2 == 0, "{}", kept.len());
@@ -285,7 +306,7 @@ mod tests {
         let script = scripted(Some(&FUNCTION_TAGS), 400_000, vec![Ok("The story so far.")]);
         let mut context = Context::default();
         context.record([(turns(4, "Page."), usage(10))]);
-        context.compact(&script.model).await.unwrap();
+        context.compact(&script.model, None).await.unwrap();
         assert!(context.messages().len() < 8);
     }
 

@@ -16,7 +16,7 @@ use crate::Tools;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(super) struct Deferred {
-    page: PageId,
+    pub(super) page: PageId,
     // Run numbers are unique only for the lifetime of this pipeline.
     #[serde(skip)]
     runs: BTreeSet<RunId>,

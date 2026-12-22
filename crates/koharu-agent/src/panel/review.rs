@@ -14,12 +14,12 @@ use serde_json::{Value, json};
 use super::Task;
 use crate::{Tools, failed, project, schema};
 
-type Ranges = Vec<(usize, usize)>;
+pub(super) type Ranges = Vec<(usize, usize)>;
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) struct Review {
     pub(super) order: Vec<PageId>,
-    delivered: BTreeMap<PageId, Hash>,
+    pub(super) delivered: BTreeMap<PageId, Hash>,
     reviewed: BTreeSet<PageId>,
     confirmed: BTreeMap<LayerId, Hash>,
 }
@@ -28,12 +28,13 @@ pub(super) struct Review {
 pub struct ReviewProgress {
     total: usize,
     delivered: usize,
-    reviewed: Ranges,
-    remaining: Ranges,
-    confirmed: Vec<String>,
+    pub(super) reviewed: Ranges,
+    pub(crate) remaining: Ranges,
+    pub(super) confirmed: Vec<String>,
     deferred: Vec<String>,
     issues: BTreeMap<String, String>,
     changed: Vec<String>,
+    pub(crate) editorial: Option<super::fluency::EditorialProgress>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -124,6 +125,10 @@ impl Task {
         Ok(())
     }
 
+    pub(super) fn current_read(&self, scene: &Project, page: PageId) -> Result<bool> {
+        Ok(self.review.delivered.get(&page) == Some(&self.fingerprint(scene, page)?))
+    }
+
     fn fingerprint(&self, scene: &Project, page: PageId) -> Result<Hash> {
         let scope = &self.guard.scope;
         let mut rows = Vec::new();
@@ -154,6 +159,9 @@ impl Task {
     ) -> Result<()> {
         for id in layers {
             if let Some(stamp) = self.guard.seen.get(id) {
+                if let Some(review) = &mut self.fluency {
+                    review.edited(*id, *stamp);
+                }
                 self.review.confirmed.insert(*id, *stamp);
                 self.problems.remove(id);
             } else {
@@ -237,9 +245,33 @@ impl Task {
             "No ranges marked. Reread and reconsider: {}",
             rejected.join(", ")
         );
+        if let Some(review) = &mut self.fluency {
+            review.turn.acknowledge(
+                pages
+                    .iter()
+                    .copied()
+                    .filter(|page| !self.review.reviewed.contains(page)),
+            );
+        }
         self.review.reviewed.extend(pages);
         let progress = self.progress(scene, translations)?;
-        Ok(json!({"reviewed":progress.reviewed,"remaining":progress.remaining}))
+        let mut result = json!({"reviewed":progress.reviewed,"remaining":progress.remaining});
+        if let Some(editorial) = progress.editorial {
+            if progress.remaining.is_empty() {
+                use super::fluency::ReviewStage;
+                let review = self.fluency.as_mut().unwrap();
+                review.set_stage(if editorial.open().is_empty() {
+                    ReviewStage::Final
+                } else {
+                    ReviewStage::Reconciliation
+                });
+                result["stage"] = json!(review.stage);
+            }
+            result["open_decisions"] = json!(editorial.open());
+            result["next_batch"] = json!(editorial.batch);
+            result["confirmed_edits"] = json!(progress.confirmed.len());
+        }
+        Ok(result)
     }
 
     pub(super) fn progress(
@@ -288,11 +320,21 @@ impl Task {
         for (&id, reason) in &self.problems {
             status.issues.insert(self.layer(id)?, reason.clone());
         }
+        if let Some(review) = &self.fluency {
+            for &id in scope.layers.keys() {
+                if !scope.contains(scene, id) {
+                    status.issues.insert(self.layer(id)?, "missing".to_owned());
+                }
+            }
+            status.editorial =
+                Some(self.editorial_progress(scene, translations, review, &status.remaining)?);
+        }
         Ok(status)
     }
 
     pub(super) fn tracking(&self) -> bool {
-        !self.review.delivered.is_empty()
+        self.fluency.is_some()
+            || !self.review.delivered.is_empty()
             || !self.review.confirmed.is_empty()
             || !self.deferred.is_empty()
             || !self.problems.is_empty()
@@ -326,6 +368,41 @@ mod tests {
     use koharu_renderer::Renderer;
     use parking_lot::Mutex;
     use std::sync::Arc;
+
+    #[test]
+    fn fluency_counts_reopened_pages_once_per_user_request() {
+        use crate::{Selection, Workflow};
+        let (_dir, session) = chapter();
+        let scene = session.project();
+        let mut task = Task::default();
+        let jobs = Translations::default();
+        task.submit(
+            &scene,
+            Selection::default(),
+            Some(Workflow::Fluency { direct_model: None }),
+            "Review",
+        )
+        .unwrap();
+        let range = vec![(1, 1)];
+        let read = |task: &mut Task| {
+            task.texts(&session, &jobs, Read::Range { start: 1, end: 1 }, BUDGET)
+                .unwrap();
+        };
+        read(&mut task);
+        task.mark(&scene, &jobs, &range).unwrap();
+        task.submit(&scene, Selection::default(), None, "Check the names again")
+            .unwrap();
+        task.fluency.as_mut().unwrap().turn.tick(Some(8192));
+        task.mark(&scene, &jobs, &range).unwrap();
+        assert_eq!(task.fluency.as_ref().unwrap().turn.pressure(), 2);
+        for expected in [0, 2] {
+            task.reconsider(&scene, &range).unwrap();
+            read(&mut task);
+            task.fluency.as_mut().unwrap().turn.tick(Some(8192));
+            task.mark(&scene, &jobs, &range).unwrap();
+            assert_eq!(task.fluency.as_ref().unwrap().turn.pressure(), expected);
+        }
+    }
 
     #[tokio::test]
     async fn review_records_only_explicit_ranges_and_reopens_changed_pages() {

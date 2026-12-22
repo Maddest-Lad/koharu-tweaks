@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use koharu_agent::{Agent, Event, Selection, Task};
+use koharu_agent::{Agent, Event, Selection, Task, Workflow};
 use koharu_llm::Context;
 use koharu_scene::{Hash, PageChanges, Project, Session, Uuid};
 use parking_lot::Mutex;
@@ -31,6 +31,7 @@ pub enum AgentEvent {
         prompt: String,
         model: String,
         selection: Selection,
+        workflow: Option<Workflow>,
     },
     Event {
         event: Event,
@@ -42,6 +43,7 @@ pub enum AgentEvent {
         error: String,
     },
     Repetition,
+    ReviewPaused,
     OutputLimit,
     Damaged,
     Stopped,
@@ -442,7 +444,7 @@ impl History {
             model,
         } = open
         {
-            let (cut, selection) = edit_target(&tx, source, target, prompt)?;
+            let (cut, selection, workflow) = edit_target(&tx, source, target, prompt)?;
             // Responses can finish after a correction was sent. Copy complete
             // earlier requests, including late receipts, never a raw sequence slice.
             tx.execute(
@@ -495,17 +497,27 @@ impl History {
             }
             base.inherit_references(references.as_deref().context("missing source chat")?);
             if recovery.is_some() {
-                let first: Vec<u8> = tx.query_row(
-                    "SELECT event FROM entries WHERE chat=? AND sent=1 ORDER BY seq LIMIT 1",
-                    [&id],
-                    |row| row.get(0),
-                )?;
-                let AgentEvent::Sent { selection, .. } = serde_json::from_slice(&first)? else {
-                    anyhow::bail!("missing initial selection")
-                };
-                base.begin(&session.project(), selection)?;
+                let mut requests =
+                    tx.prepare("SELECT event FROM entries WHERE chat=? AND sent=1 ORDER BY seq")?;
+                for row in requests.query_map([&id], |row| row.get::<_, Vec<u8>>(0))? {
+                    let AgentEvent::Sent {
+                        selection,
+                        workflow,
+                        prompt,
+                        ..
+                    } = serde_json::from_slice(&row?)?
+                    else {
+                        anyhow::bail!("missing assignment")
+                    };
+                    base.submit(&session.project(), selection, workflow, &prompt)?;
+                }
             }
-            base.begin(&session.project(), selection.clone())?;
+            base.submit(
+                &session.project(),
+                selection.clone(),
+                workflow.clone(),
+                prompt,
+            )?;
             tx.execute(
                 "UPDATE chats SET task=?,title=substr(?,1,96),model=? WHERE id=?",
                 params![serde_json::to_vec(&base)?, prompt, model, id],
@@ -516,6 +528,7 @@ impl History {
                     prompt: prompt.to_owned(),
                     model: model.to_owned(),
                     selection,
+                    workflow,
                 },
             ));
         }
@@ -619,6 +632,47 @@ impl History {
                 .any(|item| matches!(item.event, AgentEvent::Damaged))
             {
                 recovery = Some(Recovery::ReadOnly);
+            }
+            // A rapid correction is journaled before the preceding request
+            // settles. Until its first tool dispatch, its assignment can still
+            // be missing from the saved task. Never replay a tool or reset
+            // progress from a request that already dispatched one.
+            if recovery.is_none() && replacement.is_none() {
+                let started: HashSet<_> = unfinished
+                    .iter()
+                    .filter_map(|entry| match entry.event {
+                        AgentEvent::Sent { .. }
+                        | AgentEvent::Event {
+                            event:
+                                Event::Text { .. }
+                                | Event::Reasoning { .. }
+                                | Event::ToolInput { .. }
+                                | Event::ContextUsed { .. },
+                        } => None,
+                        _ => Some(&entry.run),
+                    })
+                    .collect();
+                for entry in &unfinished {
+                    if let AgentEvent::Sent {
+                        selection,
+                        workflow,
+                        prompt,
+                        ..
+                    } = &entry.event
+                        && !started.contains(&entry.run)
+                        && task
+                            .submit(
+                                &session.project(),
+                                selection.clone(),
+                                workflow.clone(),
+                                prompt,
+                            )
+                            .is_err()
+                    {
+                        recovery = Some(Recovery::ReadOnly);
+                        break;
+                    }
+                }
             }
             recover(&mut recovered, &unfinished);
         }
@@ -773,7 +827,7 @@ fn edit_target(
     source: &Chat,
     target: &str,
     prompt: &str,
-) -> Result<(i64, Selection)> {
+) -> Result<(i64, Selection, Option<Workflow>)> {
     ensure!(
         source.recovery != Some(Recovery::ReadOnly),
         "chat is read only"
@@ -788,6 +842,7 @@ fn edit_target(
         .context("the message is no longer in the active chat")?;
     let AgentEvent::Sent {
         selection,
+        workflow,
         prompt: original,
         ..
     } = serde_json::from_slice(&bytes)?
@@ -798,7 +853,7 @@ fn edit_target(
         !prompt.trim().is_empty() && prompt.trim() != original.trim(),
         "enter a changed message"
     );
-    Ok((cut, selection))
+    Ok((cut, selection, workflow))
 }
 
 fn now() -> i64 {
@@ -950,6 +1005,9 @@ fn interruptions(entries: &[Entry], run: &str) -> Vec<(&'static str, String)> {
             AgentEvent::OutputLimit => reason = "The output limit was reached.",
             AgentEvent::Failed { .. } => reason = "The request failed.",
             AgentEvent::Repetition => reason = "Repeated calls were stopped.",
+            AgentEvent::ReviewPaused => {
+                reason = "Review paused without progress. Resume at the unfinished batch."
+            }
             _ => {}
         }
     }
@@ -1049,6 +1107,7 @@ mod tests {
                 prompt: run.into(),
                 model: "test/local".into(),
                 selection: Selection::default(),
+                workflow: None,
             },
             None,
         );
@@ -1074,6 +1133,167 @@ mod tests {
             .apply(serde_json::from_value(json!({"label":"chapter","ops":ops})).unwrap())
             .unwrap();
         session
+    }
+
+    #[tokio::test]
+    async fn unfinished_review_restores_its_stage_and_decisions_but_an_edit_rolls_them_back() {
+        use koharu_agent::{ReviewStage, Tools};
+        use koharu_pipeline::Pipeline;
+        use koharu_renderer::Renderer;
+        use rig_core::test_utils::{MockCompletionModel, MockStreamEvent as Stream};
+        use serde_json::json;
+        use tokio_util::sync::CancellationToken;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("chapter.khr");
+        let db = dir.path().join("agent.sqlite3");
+        let pipeline = Pipeline::new(Default::default());
+        {
+            let history = Arc::new(History::new(db.clone()));
+            let mut session = chapter(&file, 3);
+            let scene = session.project();
+            let page = scene.pages().next().unwrap().id;
+            let block = scene.story(page).unwrap()[0];
+            session
+                .apply(koharu_scene::Edit {
+                    label: "Translate".into(),
+                    ops: vec![koharu_scene::Op::SetText {
+                        layer: block.into(),
+                        text: "Captain".into(),
+                    }],
+                })
+                .unwrap();
+            let (chat, _) = history.open(&session, Open::Current).unwrap();
+            let selection = Selection {
+                layers: vec![block],
+                ..Default::default()
+            };
+            let workflow = Some(Workflow::Fluency {
+                direct_model: Some("test/local".into()),
+            });
+            chat.task
+                .lock()
+                .submit(
+                    &session.project(),
+                    selection.clone(),
+                    workflow.clone(),
+                    "Polish",
+                )
+                .unwrap();
+            let sent = history.record(
+                &chat,
+                "original",
+                AgentEvent::Sent {
+                    prompt: "Polish".into(),
+                    model: "test/local".into(),
+                    selection,
+                    workflow,
+                },
+                None,
+            );
+            assert!(sent.unsaved.is_none());
+            let tools = Tools::new(
+                Arc::new(Mutex::new(session)),
+                pipeline.clone(),
+                Renderer::new(),
+            )
+            .for_chat(chat.task.clone());
+            let model = MockCompletionModel::from_stream_turns([
+                vec![
+                    Stream::tool_call("1", "set_stage", json!({"stage":"editorial"})),
+                    Stream::final_response_with_default_usage(),
+                ],
+                vec![
+                    Stream::tool_call("2", "get_texts", json!({})),
+                    Stream::final_response_with_default_usage(),
+                ],
+                vec![
+                    Stream::tool_call(
+                        "3",
+                        "defer_decision",
+                        json!({"block":"b1","question":"Rank or title?","candidate":"Commander"}),
+                    ),
+                    Stream::final_response_with_default_usage(),
+                ],
+                vec![
+                    Stream::tool_call("4", "mark_reviewed", json!({"reviewed":[[1,1]]})),
+                    Stream::final_response_with_default_usage(),
+                ],
+            ]);
+            let mut agent = Agent::new(
+                tools,
+                Tools::panel_toolset(),
+                model.erase(),
+                Context::default(),
+            );
+            let stop = CancellationToken::new();
+            let result = agent.run("Polish",stop.clone(),{
+                let history = history.clone();
+                let chat = chat.clone();
+                move |event| {
+                    if matches!(&event, Event::ToolFinished {tool, error: None,..} if tool=="mark_reviewed") {
+                        stop.cancel();
+                    }
+                    assert!(history.record(&chat,"original",AgentEvent::Event{event},None).unsaved.is_none());
+                }
+            }).await;
+            assert!(result.is_err());
+            // A second message was saved before the first request settled.
+            // Simulate process exit before either terminal checkpoint.
+            let sent = history.record(
+                &chat,
+                "correction",
+                AgentEvent::Sent {
+                    prompt: "Reconcile now".into(),
+                    model: "test/local".into(),
+                    selection: Selection::default(),
+                    workflow: Some(Workflow::Resume {
+                        stage: Some(ReviewStage::Reconciliation),
+                        direct_model: Some("test/local".into()),
+                    }),
+                },
+                None,
+            );
+            assert!(sent.unsaved.is_none());
+        }
+        let history = History::new(db);
+        let session = Arc::new(Mutex::new(
+            Session::open(&file, Default::default()).unwrap(),
+        ));
+        let (original, snapshot) = history.open(&session.lock(), Open::Current).unwrap();
+        assert!(snapshot.live.is_empty());
+        let progress = |chat: &Chat| {
+            json!(
+                Tools::new(session.clone(), pipeline.clone(), Renderer::new())
+                    .for_chat(chat.task.clone())
+                    .review_progress()
+                    .unwrap()
+            )
+        };
+        let prior = progress(&original);
+        assert_eq!(prior["total"], 1);
+        assert_eq!(prior["editorial"]["direct_model"], "test/local");
+        assert_eq!(prior["reviewed"], json!([[1, 1]]));
+        assert_eq!(prior["editorial"]["stage"], "reconciliation");
+        assert_eq!(prior["editorial"]["decisions"][0]["candidate"], "Commander");
+        let (branch, _) = history
+            .open(
+                &session.lock(),
+                Open::Edit {
+                    source: &original,
+                    target: "original",
+                    run: "replacement",
+                    prompt: "Polish with different names",
+                    model: "test/local",
+                },
+            )
+            .unwrap();
+        let fresh = progress(&branch);
+        assert_eq!(fresh["total"], 1);
+        assert_eq!(fresh["reviewed"], json!([]));
+        assert_eq!(fresh["editorial"]["stage"], "editorial");
+        assert_eq!(fresh["editorial"]["decisions"], json!([]));
+        assert_eq!(progress(&original), prior);
     }
 
     #[tokio::test]
@@ -1274,6 +1494,7 @@ mod tests {
                 prompt: "Review the next page".into(),
                 model: "local".into(),
                 selection,
+                workflow: None,
             },
             None,
         );
@@ -1612,6 +1833,7 @@ mod tests {
                     prompt: "continue".into(),
                     model: "local".into(),
                     selection: Selection::default(),
+                    workflow: None,
                 },
                 None,
             );
@@ -1747,6 +1969,7 @@ mod tests {
                     prompt: "obsolete".into(),
                     model: "old".into(),
                     selection: selected.clone(),
+                    workflow: None,
                 },
                 None,
             )
@@ -1814,7 +2037,7 @@ mod tests {
         assert_eq!(saved.entries.len(), 3);
         assert_eq!(saved.entries[1].seq, late.entry.seq);
         assert!(
-            matches!(&saved.entries[2].event,AgentEvent::Sent{prompt,model,selection} if prompt=="new question" && model=="new/local" && *selection==selected)
+            matches!(&saved.entries[2].event,AgentEvent::Sent{prompt,model,selection,..} if prompt=="new question" && model=="new/local" && *selection==selected)
         );
         let messages = format!("{:?}", branch.work.lock().await.context.messages());
         assert!(messages.contains("prior model memory"));

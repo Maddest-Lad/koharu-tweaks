@@ -11,6 +11,7 @@ import {
   type Event,
   type Transcript,
   type Selection,
+  type Workflow,
 } from '@koharu/ipc/protocol'
 
 import i18n from './i18n'
@@ -39,7 +40,14 @@ export type Turn =
       id: string
       role: 'assistant'
       parts: Part[]
-      state: 'running' | 'done' | 'failed' | 'cancelled' | 'repetition' | 'output_limit'
+      state:
+        | 'running'
+        | 'done'
+        | 'failed'
+        | 'cancelled'
+        | 'repetition'
+        | 'output_limit'
+        | 'review_paused'
       tokens?: number | null
       model?: string
       error?: string
@@ -54,6 +62,7 @@ interface Conversation {
   turns: Turn[]
   editing: { run: string; text: string; error?: string } | null
   prompt: string
+  workflow: Workflow | null
   through: number
   first: number | null
   older: boolean
@@ -71,6 +80,7 @@ export const useConversation = create<Conversation>()(() => ({
   turns: [],
   editing: null,
   prompt: '',
+  workflow: null,
   through: 0,
   first: null,
   older: false,
@@ -211,7 +221,11 @@ function append(turns: Turn[], { event, run, at }: Entry): Turn[] {
         parts.push({ type: 'text', text: event.answer })
       return { ...turn, parts, state: 'done' }
     }
-    if (event.type === 'repetition' || event.type === 'output_limit')
+    if (
+      event.type === 'repetition' ||
+      event.type === 'output_limit' ||
+      event.type === 'review_paused'
+    )
       return { ...turn, parts, state: event.type }
     return event.type === 'stopped'
       ? { ...turn, parts, state: 'cancelled' }
@@ -333,6 +347,7 @@ export async function restoreConversation(
       through,
       older,
       prompt: same || edit ? useConversation.getState().prompt : '',
+      workflow: same || edit ? useConversation.getState().workflow : null,
       editing: same ? useConversation.getState().editing : null,
       submitting: same ? useConversation.getState().submitting : 0,
     })
@@ -397,16 +412,27 @@ export function submitMessage(
 ) {
   const request = { session, stopped: false }
   unacknowledged.add(request)
-  useConversation.setState((state) => ({ submitting: state.submitting + 1, prompt: '' }))
+  const { workflow } = useConversation.getState()
+  useConversation.setState((state) => ({
+    submitting: state.submitting + 1,
+    prompt: '',
+    workflow: null,
+  }))
   sending = sending.then(async () => {
     if (useConversation.getState().session !== session) return
     try {
-      const { run } = await commands.runAgent(session, message, model, { selection })
+      const { run } = await commands.runAgent(session, message, model, {
+        message: { selection, workflow },
+      })
       if (request.stopped) await commands.stopAgent(session, run)
     } catch (error) {
       useConversation.setState((state) =>
         state.session === session
-          ? { prompt: [message, state.prompt].filter(Boolean).join('\n'), unsaved: String(error) }
+          ? {
+              prompt: [message, state.prompt].filter(Boolean).join('\n'),
+              workflow: state.workflow ?? workflow,
+              unsaved: String(error),
+            }
           : state,
       )
     } finally {

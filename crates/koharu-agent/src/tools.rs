@@ -99,6 +99,20 @@ impl Tools {
         tools
     }
 
+    pub(crate) fn fluency_toolset() -> ToolSet {
+        use crate::panel::fluency;
+        let mut tools = ToolSet::default();
+        tools.add_tool(crate::panel::guard::Outline);
+        tools.add_tool(crate::panel::texts::GetTexts);
+        tools.add_tool(crate::panel::review::MarkReviewed);
+        tools.add_tool(fluency::EditTranslations);
+        tools.add_tool(fluency::Inspect);
+        tools.add_tool(fluency::SetStage);
+        tools.add_tool(fluency::Defer);
+        tools.add_tool(fluency::Resolve);
+        tools
+    }
+
     pub fn for_chat(mut self, task: Arc<Mutex<Task>>) -> Self {
         self.task = Some(task);
         self
@@ -260,17 +274,17 @@ struct WaitArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct ViewArgs {
+pub(crate) struct ViewArgs {
     /// The page.
-    page: PageId,
+    pub(crate) page: PageId,
     /// Look at the page's scan alone, as it was imported, without its layers:
     /// what a block's source says, whether or not it's been cleaned up.
     #[serde(default)]
-    original: bool,
+    pub(crate) original: bool,
     /// The part of the page to look at, in page pixels, such as a block's
     /// source bounds with some room around them; the whole page when left
     /// out.
-    region: Option<Bounds>,
+    pub(crate) region: Option<Bounds>,
 }
 
 // schemars leaves `properties` out of a struct without fields, and LM Studio
@@ -519,7 +533,7 @@ impl Tool for Wait {
     }
 }
 
-struct View;
+pub(crate) struct View;
 
 impl Tool for View {
     const NAME: &'static str = "view";
@@ -1080,6 +1094,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fluency_page_request_stays_with_the_brief_after_interruption() {
+        use crate::{Selection, Workflow, panel::guard::Outline};
+        let (_dir, session) = crate::panel::texts::chapter();
+        let scene = session.project();
+        let selection = |n| {
+            let id = scene.pages().nth(n).unwrap().id;
+            Selection {
+                page: Some(id),
+                pages: vec![id],
+                layers: vec![],
+            }
+        };
+        let mut task = Task::default();
+        task.submit(
+            &scene,
+            selection(11),
+            Some(Workflow::Fluency { direct_model: None }),
+            "Polish just this page.",
+        )
+        .unwrap();
+        task.submit(&scene, selection(17), None, "Continue.")
+            .unwrap();
+        let tools = Tools::new(
+            Arc::new(Mutex::new(session)),
+            Pipeline::new(PipelineConfig::default()),
+            Renderer::new(),
+        )
+        .for_chat(Arc::new(Mutex::new(task)));
+        let mut ctx = tools.tool_context();
+        let args = |scope: Value| serde_json::from_value(json!({"scope":scope})).unwrap();
+        let result = Outline.call(&mut ctx, args(json!("page"))).await.unwrap();
+        assert_eq!(result["task"]["scope"]["pages"], json!(["p12"]));
+        assert_eq!(result["task"]["selection_at_send"]["page"], "p18");
+        assert!(
+            Outline
+                .call(&mut ctx, args(json!({"range":{"start":12,"end":18}})))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            json!(tools.review_progress().unwrap())["remaining"],
+            json!([[12, 12]])
+        );
+    }
+
+    #[tokio::test]
     async fn panel_deferred_wait_stops_without_stopping_the_background_job() {
         let (_dir, session) = crate::panel::texts::chapter();
         let scene = session.project();
@@ -1234,6 +1294,114 @@ mod tests {
             .decode(data)
             .expect("base 64");
         Ok(image::load_from_memory(&bytes).expect("a JPEG"))
+    }
+
+    #[tokio::test]
+    async fn fluency_views_require_a_current_read_and_reject_only_duplicate_regions() {
+        use crate::{
+            Selection, Workflow,
+            panel::{fluency::Inspect, texts::GetTexts},
+        };
+        let (_dir, tools) = open();
+        let page = add_page(&tools, 600, 800);
+        let mut bytes = Vec::new();
+        image::RgbImage::new(600, 800)
+            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .unwrap();
+        let file = Hash::of(&bytes);
+        let block = json!({"op":"add_layer","page":page,"index":0,"layer":{
+            "kind":"block","source":{"frame":{"box":{"bounds":{"x":12,"y":10,"width":40,"height":100}}},"content":[{"insert":"Source"}]},
+            "translation":{"content":[{"insert":"Draft"}]}
+        }});
+        let mut other = block.clone();
+        other["layer"]["source"]["frame"]["box"]["bounds"]["x"] = json!(320);
+        other["index"] = json!(1);
+        tools
+            .session
+            .lock()
+            .apply(koharu_scene::Edit {
+                label: "Scan".into(),
+                ops: vec![
+                    Op::AddFile { bytes },
+                    Op::SetBackground {
+                        page: page.into(),
+                        background: Some(Background {
+                            file,
+                            visible: true,
+                            region: None,
+                        }),
+                    },
+                    serde_json::from_value(block).unwrap(),
+                    serde_json::from_value(other).unwrap(),
+                ],
+            })
+            .unwrap();
+        let scene = tools.session.lock().project();
+        let layer = scene.story(page).unwrap()[0];
+        let mut task = Task::default();
+        task.submit(
+            &scene,
+            Selection::default(),
+            Some(Workflow::Fluency { direct_model: None }),
+            "Review",
+        )
+        .unwrap();
+        let tools = tools.for_chat(Arc::new(Mutex::new(task)));
+        let mut ctx = tools.tool_context();
+        let scan = || serde_json::from_value(json!({"block":"b1","full_page":true})).unwrap();
+        let detail = || serde_json::from_value(json!({"block":"b1"})).unwrap();
+        assert!(Inspect.call(&mut ctx, scan()).await.is_err());
+        assert!(Inspect.call(&mut ctx, detail()).await.is_err());
+        GetTexts
+            .call(&mut ctx, serde_json::from_value(json!({})).unwrap())
+            .await
+            .unwrap();
+        Inspect.call(&mut ctx, detail()).await.unwrap();
+        assert!(Inspect.call(&mut ctx, detail()).await.is_err());
+        Inspect
+            .call(
+                &mut ctx,
+                serde_json::from_value(json!({"block":"b2"})).unwrap(),
+            )
+            .await
+            .unwrap();
+        Inspect.call(&mut ctx, scan()).await.unwrap();
+        assert!(
+            Inspect
+                .call(
+                    &mut ctx,
+                    serde_json::from_value(json!({"block":"b2","full_page":true})).unwrap()
+                )
+                .await
+                .is_err()
+        );
+        tools
+            .task
+            .as_ref()
+            .unwrap()
+            .lock()
+            .submit(&scene, Selection::default(), None, "Check the full page.")
+            .unwrap();
+        Inspect.call(&mut ctx, scan()).await.unwrap();
+        assert!(Inspect.call(&mut ctx, scan()).await.is_err());
+        tools
+            .session
+            .lock()
+            .apply(koharu_scene::Edit {
+                label: "Manual".into(),
+                ops: vec![Op::SetText {
+                    layer: layer.into(),
+                    text: "Manual change".into(),
+                }],
+            })
+            .unwrap();
+        assert!(Inspect.call(&mut ctx, detail()).await.is_err());
+        GetTexts
+            .call(&mut ctx, serde_json::from_value(json!({})).unwrap())
+            .await
+            .unwrap();
+        Inspect.call(&mut ctx, detail()).await.unwrap();
+        assert!(Inspect.call(&mut ctx, detail()).await.is_err());
     }
 
     #[tokio::test]

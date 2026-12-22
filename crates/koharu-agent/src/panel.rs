@@ -2,6 +2,7 @@
 //! registration always work in persistent IDs. Only typed fields cross here.
 
 mod deferred;
+pub(crate) mod fluency;
 pub(crate) mod guard;
 pub(crate) mod review;
 pub(crate) mod texts;
@@ -28,6 +29,7 @@ pub struct Task {
     project: Option<ProjectId>,
     guard: guard::Guard,
     review: review::Review,
+    pub(crate) fluency: Option<fluency::Fluency>,
     // The desktop rebuilds these from submitted messages, never assistant text.
     #[serde(skip)]
     instructions: Vec<String>,
@@ -71,7 +73,8 @@ impl Task {
     ) -> Vec<&str> {
         let mut budget = 8192;
         let mut recalled = Vec::new();
-        for text in &self.instructions {
+        let brief = self.fluency.as_ref().map(|r| &r.brief);
+        for text in brief.into_iter().chain(&self.instructions) {
             let request = rig_core::completion::Message::user(text.clone());
             if pending == &request
                 || history.iter().any(|m| **m == request)
@@ -80,7 +83,9 @@ impl Task {
                 continue;
             }
             // Do not truncate an instruction in the middle of a qualification.
-            if text.len() <= budget {
+            if brief == Some(text) {
+                recalled.push(text.as_str());
+            } else if text.len() <= budget {
                 recalled.push(text.as_str());
                 budget -= text.len();
             }
@@ -310,13 +315,18 @@ impl Task {
                     value["task"]["refresh_order_before_marking"] = true.into();
                 }
                 if self.tracking() {
-                    value["task"]["progress"] =
-                        serde_json::to_value(self.progress(scene, translations)?)?;
+                    let mut progress = serde_json::to_value(self.progress(scene, translations)?)?;
+                    if let Some(review) = progress["editorial"].as_object_mut() {
+                        review.remove("direct_model");
+                    }
+                    value["task"]["progress"] = progress;
                 }
-                value
-                    .as_object_mut()
-                    .context("expected a project")?
-                    .remove("id");
+                let project = value.as_object_mut().context("expected a project")?;
+                project.remove("id");
+                if self.fluency.is_some() {
+                    // The font table cannot affect a translation-only assignment.
+                    project.remove("meta");
+                }
                 for (index, page) in value["pages"]
                     .as_array_mut()
                     .context("expected pages")?
@@ -415,6 +425,13 @@ impl Task {
         }
         if result == json!({}) {
             result["noop"] = true.into();
+            if let Some(review) = &self.fluency {
+                result["next"] = if review.stage == fluency::ReviewStage::Reconciliation {
+                    "These lines already match. Do not repeat the edit. Use resolve_decision for a retained or uncertain line."
+                } else {
+                    "All these lines already match. Do not repeat the edit. Use mark_reviewed for completed pages, even if nothing changed."
+                }.into();
+            }
         }
         Ok(result)
     }

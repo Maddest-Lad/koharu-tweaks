@@ -39,11 +39,12 @@ export type AgentConfig = {
 }
 
 export type AgentEvent =
-  | { type: 'sent'; prompt: string; model: string; selection: Selection }
+  | { type: 'sent'; prompt: string; model: string; selection: Selection; workflow: Workflow | null }
   | { type: 'event'; event: Event }
   | { type: 'completed'; answer: string }
   | { type: 'failed'; error: string }
   | { type: 'repetition' }
+  | { type: 'review_paused' }
   | { type: 'output_limit' }
   | { type: 'damaged' }
   | { type: 'stopped' }
@@ -54,8 +55,13 @@ export type AgentStart = {
 }
 
 export type AgentTarget =
-  | ({ selection: Selection } & { edit?: never })
-  | ({ edit: string } & { selection?: never })
+  | ({
+      message: {
+        selection: Selection
+        workflow: Workflow | null
+      }
+    } & { edit?: never })
+  | ({ edit: string } & { message?: never })
 
 export type AgentUpdate = {
   /**  Unique to this opening, including when the same file is reopened. */
@@ -317,6 +323,16 @@ export type Created =
   | { kind: 'page'; id: PageId; label: string | null }
   | { kind: 'layer'; id: LayerId; label: string | null }
 
+export type Decision = {
+  page: string
+  block: string
+  question: string
+  candidate: string | null
+  resolution: Resolution | null
+  source?: string | null
+  current?: string | null
+}
+
 /**  The detectors, by id in the section and by name. */
 export type Detector = 'koharu-layout-highres'
 
@@ -363,6 +379,13 @@ export type Edit = {
   /**  The undo menu label. */
   label: string
   ops: Op[]
+}
+
+export type EditorialProgress = {
+  stage: ReviewStage
+  batch: [number, number] | null
+  direct_model: string | null
+  decisions: Decision[]
 }
 
 /**  An emphasis mark. */
@@ -1245,6 +1268,8 @@ export type RendererConfig = {
   styles?: Partial<{ [key in Kernel]: { [key in string]: Face } }>
 }
 
+export type Resolution = 'corrected' | 'retained' | 'ambiguous' | 'needs_review'
+
 export type Result<T, E> = ({ Ok: T } & { Err?: never }) | ({ Err: E } & { Ok?: never })
 
 export type ReviewProgress = {
@@ -1256,7 +1281,10 @@ export type ReviewProgress = {
   deferred: string[]
   issues: { [key in string]: string }
   changed: string[]
+  editorial: EditorialProgress | null
 }
+
+export type ReviewStage = 'editorial' | 'reconciliation' | 'final'
 
 /**
  *  The document's version: new with each edit, and restored by undo and redo.
@@ -1442,6 +1470,7 @@ export type StudioModel = {
   key: string
   name: string
   maximum: number | null
+  reasoning_switch: boolean
   instances: StudioInstance[]
 }
 
@@ -1653,6 +1682,24 @@ export type Wand = {
   /**  Whether the edge is soft. */
   antialias: boolean
 }
+
+/**
+ *  None on a follow-up means keep the chat's workflow. An explicit choice
+ *  travels with the message, so editing its wording doesn't change the tools.
+ */
+export type Workflow =
+  | ({
+      fluency: {
+        direct_model: string | null
+      }
+    } & { resume?: never })
+  | 'general'
+  | ({
+      resume: {
+        stage: ReviewStage | null
+        direct_model: string | null
+      }
+    } & { fluency?: never })
 
 export const commands = {
   listProjects: () =>

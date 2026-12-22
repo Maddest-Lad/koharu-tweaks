@@ -66,7 +66,7 @@ impl Tool for Outline {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Page order, counts and task. Set scope only to redirect. Use reconsider to reopen ranges, e.g. [[2,4]].".into()
+        "Page order, counts and task. Use reconsider to reopen ranges, e.g. [[2,4]]. Use scope before the first read only for an explicit page or subrange during a fluency review.".into()
     }
 
     fn parameters(&self) -> Value {
@@ -91,7 +91,23 @@ impl Tool for Outline {
             let mut current = task.lock();
             let mut next = current.clone();
             if let Some(scope) = args.scope {
+                if next.fluency.is_some() && !matches!(scope, Focus::Page | Focus::Range { .. }) {
+                    return Err(failed(
+                        "Use the assigned scope. Narrow a fluency review only to the original page or an explicit subrange.",
+                    ));
+                }
                 next.focus(&scene, scope).map_err(failed)?;
+                if current.fluency.is_some()
+                    && (!current.review.delivered.is_empty()
+                        || current.cursor.is_some()
+                        || !current.guard.scope.layers.is_empty()
+                        || !next.guard.scope.pages.is_subset(&current.guard.scope.pages)
+                            && !current.guard.scope.pages.is_empty())
+                {
+                    return Err(failed(
+                        "Stay in the original selection. Read the current batch with get_texts.",
+                    ));
+                }
             }
             if let Some(ranges) = args.reconsider {
                 next.reconsider(&scene, &ranges).map_err(failed)?;
@@ -160,7 +176,13 @@ impl Task {
     }
 
     fn focus(&mut self, scene: &Project, focus: Focus) -> Result<()> {
-        let selection = &self.guard.latest;
+        // “This page” in a review refers to the page sent with the brief,
+        // even if a follow-up reached the queue before the first read.
+        let selection = if self.fluency.is_some() {
+            self.guard.anchor.as_ref().unwrap_or(&self.guard.latest)
+        } else {
+            &self.guard.latest
+        };
         let mut scope = Scope::default();
         match focus {
             Focus::Chapter => (),
@@ -324,6 +346,9 @@ impl Task {
         translations: &Translations,
     ) -> Result<()> {
         ensure!(self.project == Some(scene.id()), "wrong project");
+        if self.fluency.is_some() {
+            self.check_translations(scene, edit)?;
+        }
         let scope = &self.guard.scope;
         let mut targets = BTreeSet::new();
         let mut target = |layer: &Ref| {

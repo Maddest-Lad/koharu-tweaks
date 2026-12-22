@@ -19,11 +19,36 @@ use super::{Http, key, reqwest, unlisted, untimed};
 pub const PROVIDER_NAME: &str = "lmstudio";
 const URL: &str = "http://localhost:1234";
 
+// Each evaluation process owns one anonymous endpoint. Never forward the desktop
+// credential to a server selected by an experiment.
+#[cfg(feature = "evaluation")]
+static EVALUATION: std::sync::OnceLock<(String, u32)> = std::sync::OnceLock::new();
+
+#[cfg(feature = "evaluation")]
+pub fn set_evaluation_target(address: &str, context: u32) -> Result<()> {
+    let url = url::Url::parse(address)?;
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && context > 0,
+        "expected a server origin and a positive context length"
+    );
+    EVALUATION
+        .set((url.origin().ascii_serialization(), context))
+        .map_err(|_| anyhow::anyhow!("evaluation target already set"))
+}
+
 #[derive(Serialize, Type)]
 pub struct StudioModel {
     key: String,
     name: String,
     maximum: Option<u32>,
+    reasoning_switch: bool,
     instances: Vec<StudioInstance>,
     #[serde(skip)]
     capabilities: Value,
@@ -157,6 +182,13 @@ impl Server {
                     key: key.to_owned(),
                     name,
                     maximum: tokens(&m["max_context_length"]),
+                    reasoning_switch: m["capabilities"]["reasoning"]["allowed_options"]
+                        .as_array()
+                        .is_some_and(|options| {
+                            options.len() == 2
+                                && options.iter().any(|x| x == "on")
+                                && options.iter().any(|x| x == "off")
+                        }),
                     instances,
                     capabilities: m["capabilities"].clone(),
                 })
@@ -174,24 +206,54 @@ pub async fn manage(action: StudioAction) -> Result<()> {
     Ok(())
 }
 
+fn instance<'a>(models: &'a [StudioModel], id: &str) -> Option<&'a StudioInstance> {
+    // An exact loaded identifier supersedes the catalog key, even with siblings.
+    models
+        .iter()
+        .flat_map(|m| &m.instances)
+        .find(|i| i.id == id)
+        .or_else(|| {
+            let model = models.iter().find(|m| m.key == id)?;
+            match model.instances.as_slice() {
+                [only] => Some(only),
+                _ => None,
+            }
+        })
+}
+
 pub(super) async fn connect(id: &str) -> Result<DynModel<Completion>> {
-    let server = Server::configured().await?;
+    #[cfg(feature = "evaluation")]
+    let target_config = EVALUATION.get();
+    #[cfg(not(feature = "evaluation"))]
+    let target_config: Option<&(String, u32)> = None;
+    let server = match target_config {
+        Some((url, _)) => Server {
+            url: url.clone(),
+            token: None,
+        },
+        None => Server::configured().await?,
+    };
     let vendor = ProviderId::declare(PROVIDER_NAME)?;
     let mut spec = unlisted(vendor, id);
     let mut target = id.to_owned();
     // An unavailable catalog must not prevent a configured chat endpoint from answering.
-    if let Ok(models) = server.list().await
-        && let Some(model) = models.iter().find(|m| m.key == id)
+    let inventory = server.list().await;
+    if let Some((_, context)) = target_config {
+        let models = inventory?;
+        ensure!(
+            models
+                .iter()
+                .flat_map(|m| &m.instances)
+                .any(|i| i.id == id && i.context == Some(*context)),
+            "evaluation model or context changed"
+        );
+        spec = spec.with_context_window(*context);
+    } else if let Ok(models) = inventory
+        && let Some(instance) = instance(&models, id)
     {
-        let instance = match model.instances.as_slice() {
-            [only] => Some(only),
-            many => many.iter().find(|i| i.id == id),
-        };
-        if let Some(instance) = instance {
-            target.clone_from(&instance.id);
-            if let Some(context) = instance.context {
-                spec = spec.with_context_window(context);
-            }
+        target.clone_from(&instance.id);
+        if let Some(context) = instance.context {
+            spec = spec.with_context_window(context);
         }
     }
     let mut model = OpenAIConfig::new(server.token.unwrap_or_default())
@@ -241,7 +303,7 @@ mod tests {
                 (
                     "GET /api/v1/models",
                     Value::Null,
-                    json!({"models":[{"type":"embedding"},{"type":"llm","key":"owner/model","display_name":"Studio Test","quantization":{"name":"Q4_K_P"},"max_context_length":65536,"loaded_instances":[{"id":"custom","config":{"context_length":8192}}]}]}),
+                    json!({"models":[{"type":"embedding"},{"type":"llm","key":"owner/model","display_name":"Studio Test","capabilities":{"reasoning":{"allowed_options":["on","off"]}},"quantization":{"name":"Q4_K_P"},"max_context_length":65536,"loaded_instances":[{"id":"custom","config":{"context_length":8192}}]}]}),
                 ),
                 (
                     "POST /api/v1/models/load",
@@ -291,11 +353,19 @@ mod tests {
                 .unwrap();
             }
         });
-        let list = server.list().await.unwrap();
+        let mut list = server.list().await.unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].name, "Studio Test · Q4_K_P");
         assert_eq!(list[0].maximum, Some(65536));
+        assert!(list[0].reasoning_switch);
         assert_eq!(list[0].instances[0].context, Some(8192));
+        assert_eq!(instance(&list, "owner/model").unwrap().id, "custom");
+        list[0].instances.push(StudioInstance {
+            id: "other".into(),
+            context: Some(4096),
+        });
+        assert_eq!(instance(&list, "custom").unwrap().context, Some(8192));
+        assert!(instance(&list, "owner/model").is_none());
         server
             .request(Some(&StudioAction::Load {
                 model: list[0].key.clone(),

@@ -8,7 +8,7 @@ use futures::{
     FutureExt as _,
     future::{BoxFuture, Shared},
 };
-use koharu_agent::{Agent, AgentConfig, Panel, Selection, Tools};
+use koharu_agent::{Agent, AgentConfig, Panel, Selection, Tools, Workflow};
 use koharu_llm::{Context, Size};
 use koharu_scene::Uuid;
 use rig_agent::tool::ToolSet;
@@ -124,7 +124,10 @@ pub fn select_agent_chat(
 #[derive(serde::Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum AgentTarget {
-    Selection(Selection),
+    Message {
+        selection: Selection,
+        workflow: Option<Workflow>,
+    },
     Edit(String),
 }
 
@@ -201,16 +204,21 @@ pub async fn run_agent(
             edited = Some(snapshot);
             (Ok(()), through, true)
         }
-        AgentTarget::Selection(selection) => {
+        AgentTarget::Message {
+            selection,
+            workflow,
+        } => {
             // Stop accepting work from the old generation immediately. Its tool
             // receipts and context must settle before even a rapid second correction.
             let assignment = if let Some(active) = project.run.take() {
                 active.stop.cancel();
-                previous = Some((active.settled, selection.clone()));
+                previous = Some((active.settled, selection.clone(), workflow.clone()));
                 Ok(())
             } else {
                 let scene = project.session.lock().project();
-                chat.task.lock().begin(&scene, selection.clone())
+                chat.task
+                    .lock()
+                    .submit(&scene, selection.clone(), workflow.clone(), &prompt)
             };
             let sent = app.history.record(
                 &chat,
@@ -219,6 +227,7 @@ pub async fn run_agent(
                     prompt: prompt.clone(),
                     model: model.clone(),
                     selection,
+                    workflow,
                 },
                 None,
             );
@@ -246,10 +255,10 @@ pub async fn run_agent(
     let run = id.clone();
     let settled = tokio::spawn(
         async move {
-            let assignment = if let Some((previous, selection)) = previous {
+            let assignment = if let Some((previous, selection, workflow)) = previous {
                 previous.await;
                 let scene = tools.session().lock().project();
-                chat.task.lock().begin(&scene, selection)
+                chat.task.lock().submit(&scene, selection, workflow, &prompt)
             } else {
                 assignment
             };
@@ -321,6 +330,7 @@ pub async fn run_agent(
                 Ok(answer) => AgentEvent::Completed { answer },
                 Err(_) if stop.is_cancelled() => AgentEvent::Stopped,
                 Err(error) if error.is::<koharu_agent::RepeatedCalls>() => AgentEvent::Repetition,
+                Err(error) if error.is::<koharu_agent::ReviewPaused>() => AgentEvent::ReviewPaused,
                 Err(error) if error.is::<koharu_agent::OutputLimit>() => AgentEvent::OutputLimit,
                 Err(error) => AgentEvent::Failed {
                     error: format!("{error:#}"),

@@ -111,6 +111,9 @@ impl<'a> Turn<'a> {
                 request = request.temperature(temperature);
             }
             let response = request.await?;
+            for call in &response.completion_calls {
+                tracing::debug!(usage = ?call.usage, "translation completion");
+            }
             // rig holds the answer to the schema, so what's left to refuse is
             // a blank text.
             let translations = answers(&response.output(), &self.keys).map_err(|error| Missed {

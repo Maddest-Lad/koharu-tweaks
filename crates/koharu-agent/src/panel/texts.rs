@@ -13,7 +13,10 @@ use rig_core::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Task;
+use super::{
+    Task,
+    fluency::{BATCH, ReviewStage},
+};
 use crate::{failed, project};
 
 /// Limit UTF-8 bytes, including framing. Never split a line of dialogue.
@@ -36,14 +39,14 @@ impl Tool for GetTexts {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Source and translations in Story order. Use {} for all, start and end for a 1-based inclusive range, or cursor from next.".into()
+        "Read source and translations in story order. Use {} for the default read (current batch in fluency, otherwise all pages), or start and end for an inclusive 1-based range. Supply both bounds together. Only copy a cursor from next.".into()
     }
 
     fn parameters(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"properties":{
             "start":{"type":"integer","minimum":1}, "end":{"type":"integer","minimum":1},
             "cursor":{"type":"string","pattern":"^c[1-9][0-9]*$"}
-        }})
+        },"dependentRequired":{"start":["end"],"end":["start"]}})
     }
 
     fn annotations(&self) -> ToolAnnotations {
@@ -123,8 +126,17 @@ impl Task {
                             start > 0 && start <= end && end <= count,
                             "expected 1 <= start <= end <= {count}"
                         );
+                        ensure!(
+                            self.fluency.is_none() || end - start < BATCH,
+                            "Read at most {BATCH} pages at a time."
+                        );
                         (start, end)
                     }
+                    _ if self.fluency.is_some() => self
+                        .progress(&scene, translations)?
+                        .editorial
+                        .and_then(|review| review.batch)
+                        .context("No outstanding batch. Specify start and end to reread a page.")?,
                     _ => (1, count),
                 };
                 let Answer::Texts(texts) = session.query(Query::GetTexts)? else {
@@ -137,9 +149,15 @@ impl Task {
                 self.review.order = scene.pages().map(|page| page.id).collect();
                 let mut pages = Vec::new();
                 for (index, page) in scene.pages().enumerate().take(end).skip(start - 1) {
-                    let rows = rows.remove(&page.id).unwrap_or_default();
+                    if self.fluency.is_some() && !self.guard.scope.includes(page.id) {
+                        continue;
+                    }
+                    let mut rows = rows.remove(&page.id).unwrap_or_default();
                     let hidden = scene.blocks(page.id)?.len()
                         - rows.iter().filter(|row| row.source.is_some()).count();
+                    if self.fluency.is_some() {
+                        rows.retain(|row| self.guard.scope.contains(&scene, row.layer));
+                    }
                     pages.push(Page {
                         number: index + 1,
                         id: page.id,
@@ -219,6 +237,13 @@ impl Task {
             }
             cursor.page += 1;
             cursor.row = 0;
+        }
+        // A manual correction or explicit reread can reopen a completed review.
+        if !output.is_empty()
+            && let Some(review) = &mut self.fluency
+            && review.stage == ReviewStage::Final
+        {
+            review.stage = ReviewStage::Editorial;
         }
         answer["pages"] = Value::Array(output);
         if cursor.page < cursor.pages.len() {

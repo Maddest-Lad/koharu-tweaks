@@ -58,9 +58,21 @@ export function AgentPresets({ disabled }: { disabled: boolean }) {
               const text = t(`agent.prompts.${id}`, { lng: 'en-US' })
               useConversation.setState(({ prompt }) => ({
                 prompt: prompt ? prompt + '\n\n' + text : text,
+                workflow: id === 'polish' ? { fluency: { direct_model: null } } : 'general',
               }))
               setOpen(false)
-              requestAnimationFrame(() => document.getElementById('agent-message')?.focus())
+              requestAnimationFrame(() => {
+                const input = document.getElementById('agent-message')
+                if (!(input instanceof HTMLTextAreaElement)) return
+                input.focus()
+                if (id === 'polish' && input.value.endsWith(text)) {
+                  const note = text.indexOf('•')
+                  if (note < 0) return
+                  const start = input.value.length - text.length + text.indexOf('\n', note)
+                  input.setSelectionRange(start, start)
+                  input.scrollTop = input.scrollHeight
+                }
+              })
             }}
           >
             <Icon className='size-3.5 shrink-0 text-muted-foreground' />
@@ -74,22 +86,13 @@ export function AgentPresets({ disabled }: { disabled: boolean }) {
 
 export const studioActionKey = ['manageStudioModel'] as const
 
-export function StudioControls({
-  reference,
-  busy,
-  tokens,
-}: {
-  reference: string
-  busy: boolean
-  tokens?: number | null
-}) {
-  const { t, i18n } = useTranslation()
+const studioModelsKey = ['studioModels'] as const
+
+export function useStudioModel(reference: string | null, busy: boolean) {
   const [open, setOpen] = useState(false)
-  const [context, setContext] = useState('')
-  const studio = vendorName('lmstudio', t)
-  const queryKey = ['studioModels'] as const
   const inventory = useQuery({
-    queryKey,
+    queryKey: studioModelsKey,
+    enabled: !!reference,
     queryFn: () => commands.listStudioModels(),
     staleTime: 0,
     refetchInterval: (query) => ((open || busy) && !query.state.error ? 10000 : false),
@@ -99,21 +102,37 @@ export function StudioControls({
   const wasBusy = useRef(busy)
   const { refetch } = inventory
   useEffect(() => {
-    if (wasBusy.current && !busy) void refetch()
+    if (reference && wasBusy.current && !busy) void refetch()
     wasBusy.current = busy
-  }, [busy, refetch])
-  const change = useMutation({
-    mutationKey: studioActionKey,
-    mutationFn: (action: StudioAction) => commands.manageStudioModel(action),
-    onSettled: () => refresh(queryKey),
-  })
-  const model = inventory.isError
-    ? undefined
-    : inventory.data?.find((m) => 'lmstudio/' + m.key === reference)
+  }, [busy, refetch, reference])
+  const models = inventory.isError ? undefined : inventory.data
+  const model =
+    models?.find((m) => m.instances.some((i) => 'lmstudio/' + i.id === reference)) ??
+    models?.find((m) => 'lmstudio/' + m.key === reference)
   const instance =
     model?.instances.length === 1
       ? model.instances[0]
-      : model?.instances.find((i) => i.id === model.key)
+      : model?.instances.find((i) => 'lmstudio/' + i.id === reference)
+  return { model, instance, inventory, open, setOpen }
+}
+
+export function StudioControls({
+  data: { model, instance, inventory, open, setOpen },
+  busy,
+  tokens,
+}: {
+  data: ReturnType<typeof useStudioModel>
+  busy: boolean
+  tokens?: number | null
+}) {
+  const { t, i18n } = useTranslation()
+  const [context, setContext] = useState('')
+  const studio = vendorName('lmstudio', t)
+  const change = useMutation({
+    mutationKey: studioActionKey,
+    mutationFn: (action: StudioAction) => commands.manageStudioModel(action),
+    onSettled: () => refresh(studioModelsKey),
+  })
   const windowSize = instance?.context
   const fraction = windowSize && tokens != null ? tokens / windowSize : null
   const percent = fraction?.toLocaleString(i18n.language, { style: 'percent' })
@@ -164,7 +183,7 @@ export function StudioControls({
             variant='ghost'
             aria-label={t('agent.refresh')}
             disabled={inventory.isFetching || change.isPending}
-            onClick={() => void refresh(queryKey, modelsKey)}
+            onClick={() => void refresh(studioModelsKey, modelsKey)}
           >
             {inventory.isFetching ? <Spinner /> : <RefreshCw className='size-3.5' />}
           </Button>
