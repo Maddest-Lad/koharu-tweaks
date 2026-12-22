@@ -131,7 +131,7 @@ export function AgentPanel() {
   const canEdit = !!session && !loading && !submitting && !unsaved && recovery !== 'read_only'
   const usage = turns.findLast((turn) => turn.role === 'assistant' && turn.tokens !== undefined)
   const picker =
-    'h-6 w-auto max-w-36 min-w-0 gap-1 border-0 bg-transparent px-1.5 text-[11px] text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
+    'h-6 w-auto min-w-0 gap-1 border-0 bg-transparent px-1.5 text-[11px] text-muted-foreground shadow-none hover:bg-muted hover:text-foreground dark:bg-transparent dark:hover:bg-muted'
 
   return (
     <div className='flex min-h-0 flex-1 flex-col'>
@@ -312,7 +312,7 @@ export function AgentPanel() {
               void submit()
             }}
           />
-          <div className='flex min-w-0 items-center gap-0.5 pt-1'>
+          <div className='grid min-w-0 grid-cols-[repeat(2,minmax(0,max-content))_1fr] items-center gap-0.5 pt-1'>
             <Popover open={choosing} onOpenChange={setChoosing}>
               <PopoverTrigger
                 type='button'
@@ -321,7 +321,6 @@ export function AgentPanel() {
                 className={cn(
                   'flex items-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-ring/40 data-open:bg-muted data-open:text-foreground',
                   picker,
-                  'flex-1',
                 )}
               >
                 <span className='truncate'>
@@ -333,7 +332,7 @@ export function AgentPanel() {
                 side='top'
                 align='start'
                 sideOffset={6}
-                className='w-64 gap-0 overflow-hidden p-1'
+                className='w-(--anchor-width) min-w-64 gap-0 overflow-hidden p-1'
               >
                 <ModelPicker
                   value={model}
@@ -354,12 +353,15 @@ export function AgentPanel() {
                 ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
               ])}
               label={t('agent.reasoning')}
-              className={cn(picker, 'max-w-20 shrink-0')}
+              className={cn(
+                picker,
+                '*:data-[slot=select-value]:block *:data-[slot=select-value]:truncate',
+              )}
               onChange={(reasoning) =>
                 saveConfig({ ...config, reasoning: reasoning === 'default' ? null : reasoning })
               }
             />
-            <div className='ml-auto flex shrink-0 items-center gap-1'>
+            <div className='ml-auto flex items-center gap-1'>
               <Popover open={history} onOpenChange={setHistory}>
                 <PopoverTrigger
                   type='button'

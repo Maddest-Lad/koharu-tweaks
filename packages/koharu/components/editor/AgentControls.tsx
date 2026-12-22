@@ -115,17 +115,18 @@ export function StudioControls({
       ? model.instances[0]
       : model?.instances.find((i) => i.id === model.key)
   const windowSize = instance?.context
-  const percent = windowSize && tokens != null ? Math.round((tokens * 100) / windowSize) : null
+  const fraction = windowSize && tokens != null ? tokens / windowSize : null
+  const percent = fraction?.toLocaleString(i18n.language, { style: 'percent' })
   const format = (n: number) => n.toLocaleString(i18n.language)
+  const usage =
+    tokens == null
+      ? null
+      : `${t('agent.lastUsage')} · ${format(tokens)}` +
+        (windowSize ? ` / ${format(windowSize)} (${percent})` : '')
   const count = context === '' ? null : Number(context)
   const invalid =
     count !== null &&
     (!Number.isSafeInteger(count) || count < 1 || count > (model?.maximum ?? 4294967295))
-  const label = windowSize
-    ? percent !== null && tokens != null
-      ? format(tokens) + ' / ' + format(windowSize) + ' · ' + percent + '%'
-      : format(windowSize)
-    : studio
 
   return (
     <Popover
@@ -139,7 +140,7 @@ export function StudioControls({
         type='button'
         className={trigger}
         aria-label={studio}
-        title={studio + ' · ' + t('settings.providers.contextWindow')}
+        title={studio + ' · ' + (usage ?? t('settings.providers.contextWindow'))}
       >
         {change.isPending ? (
           <Spinner className='size-3.5' />
@@ -147,7 +148,7 @@ export function StudioControls({
           <CircleGauge className='size-3.5 shrink-0' />
         )}
         <span dir='ltr' className='truncate tabular-nums'>
-          {label}
+          {percent ?? studio}
         </span>
       </PopoverTrigger>
       <PopoverContent
@@ -176,19 +177,12 @@ export function StudioControls({
                 {t('agent.maximum')} · {format(model.maximum)}
               </p>
             )}
-            {tokens != null && (
-              <p className='text-muted-foreground'>
-                {t('agent.lastUsage')} · {format(tokens)}
-                {percent !== null &&
-                  windowSize &&
-                  ' / ' + format(windowSize) + ' (' + percent + '%)'}
-              </p>
-            )}
-            {percent !== null && (
+            {usage && <p className='text-muted-foreground'>{usage}</p>}
+            {fraction !== null && (
               <div className='h-1.5 overflow-hidden rounded-full bg-muted'>
                 <div
-                  className={percent >= 90 ? 'h-full bg-amber-500' : 'h-full bg-primary'}
-                  style={{ width: Math.min(percent, 100) + '%' }}
+                  className={fraction >= 0.9 ? 'h-full bg-amber-500' : 'h-full bg-primary'}
+                  style={{ width: Math.min(fraction * 100, 100) + '%' }}
                 />
               </div>
             )}
