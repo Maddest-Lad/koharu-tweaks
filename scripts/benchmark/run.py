@@ -136,10 +136,17 @@ def recover(root, specs, hours):
                 finish(record, read(d / "result.json"))
             else:
                 if (d / "pid.json").is_file():
-                    # A detached child could still be using this GPU after a crash.
+                    # A detached child can outlive the runner, and a reboot can
+                    # reassign its PID. The worker saved this time after spawn.
                     import psutil
-                    pid = read(d / "pid.json")["pid"]
-                    check(not psutil.pid_exists(pid), f"{key} worker {pid} is still alive")
+                    saved = read(d / "pid.json")
+                    try:
+                        created = psutil.Process(saved["pid"]).create_time()
+                    except psutil.NoSuchProcess:
+                        pass
+                    else:
+                        check(created > saved["started"] + 1,
+                              f"{key} worker {saved['pid']} is still alive")
                 finish(record, {"state": "interrupted", "attempt": d.name,
                                 "wall": round(now-record["began"], 2), "reason": "worker lost"})
         if record["state"] in {"done", "incomplete"}:

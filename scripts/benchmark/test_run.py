@@ -82,6 +82,28 @@ class BatchTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "frames"):
                         reduce_attempt(reread, {"action": "read"}, original)
 
+    def test_resume_checks_worker_identity_after_pid_reuse(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            specs = {"a": {"action": "measure", "lane": "pc"}}
+            state = run.recover(root, specs, 1)
+            state["jobs"]["a"].update(state="running", attempt="try-01", began=90)
+            save(root / "state.json", state)
+            folder = root / "a" / "try-01"
+            folder.mkdir(parents=True)
+            save(folder / "pid.json", {"pid": 77, "started": 100})
+            processes = unittest.mock.Mock()
+            with patch.dict("sys.modules", psutil=processes):
+                worker = processes.Process.return_value
+                worker.create_time.return_value = 99.9
+                with self.assertRaisesRegex(ValueError, "still alive"):
+                    run.recover(root, specs, 1)
+                worker.create_time.return_value = 200
+                resumed = run.recover(root, specs, 1)
+                self.assertEqual(resumed["deadline"], state["deadline"])
+                self.assertEqual(resumed["jobs"]["a"]["state"], "pending")
+                self.assertEqual(resumed["jobs"]["a"]["attempts"][0]["state"], "interrupted")
+
     def test_stop_resume_and_failed_parent(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
