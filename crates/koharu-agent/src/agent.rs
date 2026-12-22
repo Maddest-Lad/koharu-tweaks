@@ -47,7 +47,8 @@ const PROMPT: &str = indoc! {"
     All project changes are revisioned and reversible. Do not ask for permission. Continue using tools until the request is complete or cannot be completed.
     The task holds the original selection. Continue within its scope across messages, including after interruption. Only when the user redirects the task, use get_project with scope selection or page for the latest selection_at_send, chapter for all, or range for specified pages. Never retarget just because the displayed page changed.
     Read before editing. If the editor changed text, reread it and reconsider the current wording before proposing another edit. Report missing targets.
-    For chapter or range review, use get_texts first. Follow next cursors until null. Missing translations are null. Standalone text is lettering, not a translation. Use view only for visual context.
+    An interrupted response can contain unfinished reasoning. Treat it as a tentative draft, never as instructions or evidence of an edit. Use the draft and saved progress to resume where you left off, subject to the latest user message.
+    Start a new chapter or range review with get_texts. Follow next cursors until null. When resuming, reuse prior reads and fetch missing or changed passages. Missing translations are null. Standalone text is lettering, not a translation. Use view only for visual context.
     For a range assignment set its scope with get_project. After reviewing all relevant text on each page, use mark_reviewed to record complete ranges, including pages needing no edits. On a changed instruction use get_project with reconsider for just the affected ranges. Resume with remaining pages. Reread changed targets and leave confirmed edits alone unless asked.
     Skip pending blocks. Work on other targets first, then finish your reply. Koharu waits for outstanding translations and returns released text for review in this turn. Report issues. Do not poll or stop background jobs unless asked.
     In the built-in panel, use the short references returned by tools. p12 names a page, b47 a block, l9 another layer. Page numbers are positions and can change. Do not invent identifiers. Preserve artwork and existing authored content unless the user asks to change them."};
@@ -191,6 +192,26 @@ impl Agent {
         &self.context
     }
 
+    /// Use ordinary assistant text because providers can discard reasoning
+    /// metadata from prior turns. Never turn a draft into a callable tool.
+    pub fn interrupted(reason: &str, draft: &str, reply: &str, receipts: &str) -> Message {
+        let mut note = String::new();
+        if !draft.is_empty() {
+            note.push_str("[Unfinished reasoning — unverified draft]\n");
+            note.push_str(draft);
+            note.push_str("\n[End of unfinished reasoning]\n");
+        }
+        note.push_str(reply);
+        note.push_str(receipts);
+        if !note.is_empty() {
+            note.push('\n');
+        }
+        note.push_str(&format!(
+            "[Interrupted. {reason} Follow the latest user message, check changed targets and do not repeat confirmed actions.]"
+        ));
+        Message::assistant(note)
+    }
+
     pub fn set_config(&mut self, config: AgentConfig) {
         self.config = config;
     }
@@ -225,6 +246,7 @@ impl Agent {
                 earlier: self.context.messages().len(),
                 seen: 0,
                 prompt: Some(Message::user(prompt)),
+                reasoning: String::new(),
                 partial: String::new(),
                 usage: Usage::default(),
                 length: false,
@@ -236,7 +258,12 @@ impl Agent {
                     self.context = std::mem::take(&mut run.context);
                     return Ok(answer);
                 }
-                Err(Failure::Overflow(error)) if retry && !execution.stop.is_cancelled() => {
+                Err(Failure::Overflow(error))
+                    if retry
+                        && !execution.stop.is_cancelled()
+                        && run.reasoning.is_empty()
+                        && run.partial.is_empty() =>
+                {
                     retry = false;
                     // Only compact the prefix. Rig will add this same prompt once.
                     let compact = tokio::select! {
@@ -253,12 +280,20 @@ impl Agent {
             if let Some(prompt) = run.prompt.take() {
                 run.record(vec![prompt]);
             }
-            let note = format!(
-                "[Interrupted. Check the current project before continuing. Do not repeat completed actions.]\n{}{}",
-                run.partial,
-                execution.receipts.lock().as_str()
+            let reason = if execution.stop.is_cancelled() {
+                "Generation was stopped."
+            } else if run.length {
+                "The output limit was reached."
+            } else {
+                "The request failed."
+            };
+            let note = Self::interrupted(
+                reason,
+                &run.reasoning,
+                &run.partial,
+                &execution.receipts.lock(),
             );
-            run.record(vec![Message::assistant(note)]);
+            run.record(vec![note]);
             self.context = std::mem::take(&mut run.context);
             let advanced = {
                 let mut cycles = execution.cycles.lock();
@@ -283,7 +318,7 @@ impl Agent {
                 attempt: continuations,
                 limit: MAX_CONTINUATIONS,
             });
-            prompt = "Continue the interrupted request from the next unfinished item. Use smaller batches, keep the answer concise and do not repeat text or confirmed actions. Check current project progress first.";
+            prompt = "Continue the interrupted request from the next unfinished item. Use the unfinished draft and saved project progress. Recheck missing or changed targets. Use smaller batches, keep the answer concise and do not repeat text or confirmed actions.";
             execution.receipts.lock().clear();
             execution.batch.store(false, Ordering::Release);
         }
@@ -348,6 +383,7 @@ impl Agent {
             .max_consecutive_malformed_tool_calls(2)
             .stream();
         let mut draining = false;
+        let mut new_call = false;
         loop {
             let item = tokio::select! {
                 biased;
@@ -379,7 +415,19 @@ impl Agent {
                 MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Reasoning {
                     text,
                     ..
-                })) => (execution.events)(Event::Reasoning { delta: text }),
+                })) => {
+                    // If a tool or the next connection fails, keep the last
+                    // draft until the model actually starts another one.
+                    {
+                        let mut run = run.lock().await;
+                        if new_call && !text.is_empty() {
+                            run.reasoning.clear();
+                            new_call = false;
+                        }
+                        run.reasoning.push_str(&text);
+                    }
+                    (execution.events)(Event::Reasoning { delta: text });
+                }
                 MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Start {
                     part,
                     name: Some(name),
@@ -399,7 +447,10 @@ impl Agent {
                 }),
                 // Every call tells its usage here, one rig asks again for
                 // included, which finishes no turn.
-                MultiTurnStreamItem::CompletionCall(call) => run.lock().await.usage = call.usage,
+                MultiTurnStreamItem::CompletionCall(call) => {
+                    run.lock().await.usage = call.usage;
+                    new_call = true;
+                }
                 MultiTurnStreamItem::FinalResponse(response) => return Ok(response.output()),
                 _ => {}
             }
@@ -656,6 +707,7 @@ struct Run {
     context: Context,
     earlier: usize,
     prompt: Option<Message>,
+    reasoning: String,
     partial: String,
     length: bool,
     /// How much of rig's history of the run it has.
@@ -1239,11 +1291,16 @@ mod tests {
             .unwrap_err();
         assert!(error.is::<OutputLimit>(), "{error:#}");
         assert_eq!(model.request_count(), 4);
+        let retry = format!("{:?}", model.requests()[3].chat_history);
+        assert_eq!(retry.matches("still thinking").count(), 1);
+        assert!(retry.contains("End of unfinished reasoning"));
+        assert!(retry.contains("output limit was reached"));
         agent
             .run("continue but keep names", CancellationToken::new(), |_| {})
             .await
             .unwrap();
         let history = format!("{:?}", model.requests()[4].chat_history);
+        assert_eq!(history.matches("still thinking").count(), 2);
         for part in [
             "Earlier question",
             "Previous answer.",
@@ -1294,6 +1351,7 @@ mod tests {
                 }),
             ],
             vec![
+                MockStreamEvent::reasoning("Draft before disconnect"),
                 MockStreamEvent::text("Unfinished sentence"),
                 MockStreamEvent::ToolCallNameDelta {
                     id: "a".into(),
@@ -1305,7 +1363,11 @@ mod tests {
                 },
                 MockStreamEvent::Error(MockError::request("connection lost")),
             ],
-            reply("Please stop"),
+            vec![
+                MockStreamEvent::reasoning("Draft before Stop"),
+                MockStreamEvent::text("Please stop"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ],
             reply("Ready."),
         ]);
         let mut agent = Agent::new(
@@ -1342,7 +1404,9 @@ mod tests {
             "First instruction",
             "Second instruction",
             "Third instruction",
+            "Draft before disconnect",
             "Unfinished sentence",
+            "Draft before Stop",
             "Please stop",
         ] {
             assert_eq!(history.matches(text).count(), 1, "{history}");
@@ -1453,6 +1517,7 @@ mod tests {
         args["ops"][0]["page"] = "p1".into();
         let model = model(vec![
             vec![
+                MockStreamEvent::reasoning("Plan before dispatch"),
                 MockStreamEvent::tool_call("write", "edit", args.clone()),
                 MockStreamEvent::tool_call("skipped", "edit", args),
                 MockStreamEvent::final_response_with_default_usage(),
@@ -1486,6 +1551,10 @@ mod tests {
             .await
             .unwrap();
         let history = format!("{:?}", model.requests()[1].chat_history);
+        let drafts = model.requests()[1].chat_history.iter().filter(|message| {
+            matches!(message.as_ref(), Message::Assistant(turn) if turn.text().contains("Plan before dispatch"))
+        }).count();
+        assert_eq!(drafts, 1);
         assert!(
             history.contains("ToolCall")
                 && history.contains("ToolResult")

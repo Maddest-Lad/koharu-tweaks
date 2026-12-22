@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use koharu_agent::{Event, Selection, Task};
+use koharu_agent::{Agent, Event, Selection, Task};
 use koharu_llm::Context;
 use koharu_scene::{Hash, PageChanges, Project, Session, Uuid};
 use parking_lot::Mutex;
@@ -531,12 +531,12 @@ impl History {
             "SELECT checkpoint,context,(SELECT coalesce(max(seq),0) FROM entries WHERE chat=?) FROM chats WHERE id=?",
             params![id, id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        let mut context = Context::default();
+        let mut messages = Vec::new();
         let mut settled = None;
         if let Some(saved) = saved {
             match serde_json::from_slice::<Checkpoint>(&saved) {
                 Ok(saved) => {
-                    context.record([(saved.messages, Usage::default())]);
+                    messages = saved.messages;
                     settled = Some(saved.task);
                 }
                 Err(_) => {
@@ -611,6 +611,7 @@ impl History {
                 recovery = Some(Recovery::ReadOnly);
             }
         }
+        let mut recovered = Vec::new();
         if seq > checkpoint {
             let unfinished = entries(&tx, &id, checkpoint, None, seq)?;
             if unfinished
@@ -619,7 +620,7 @@ impl History {
             {
                 recovery = Some(Recovery::ReadOnly);
             }
-            recover(&mut context, &unfinished);
+            recover(&mut recovered, &unfinished);
         }
         // The compactable context may have dropped the initial assignment
         // or a recent correction. Fetch just those user messages.
@@ -651,19 +652,52 @@ impl History {
             )?;
             live.insert(run.to_owned());
         }
-        let chat = Arc::new(Chat {
+        let mut chat = Chat {
             recovery,
             session: Uuid::now_v7().to_string(),
             key,
             id,
             task: Arc::new(Mutex::new(task)),
-            work: tokio::sync::Mutex::new(Conversation {
-                context,
-                ..Default::default()
-            }),
+            work: Default::default(),
             head: Mutex::new(Head { seq, live }),
-        });
+        };
         let snapshot = transcript(&tx, &chat, &chat.head.lock(), None)?;
+        // The transcript can contain a draft that never made it into the
+        // compactable checkpoint. Match retained prompts from newest to oldest,
+        // so repeated corrections stay distinct and compacted turns stay out.
+        let mut boundary = messages.len();
+        for sent in snapshot.entries.iter().rev() {
+            let AgentEvent::Sent { prompt, .. } = &sent.event else {
+                continue;
+            };
+            if sent.seq > checkpoint {
+                continue;
+            }
+            let question = Message::user(prompt.clone());
+            let Some(start) = messages[..boundary].iter().rposition(|m| m == &question) else {
+                break;
+            };
+            for (reason, draft) in interruptions(&snapshot.entries, &sent.run)
+                .into_iter()
+                .rev()
+            {
+                if !draft.is_empty()
+                    && !messages[start + 1..boundary].iter().any(|m| {
+                        matches!(m, Message::Assistant(turn) if turn.content.iter()
+                        .filter_map(|part| part.as_text()).any(|text| text.contains(&draft)))
+                    })
+                {
+                    messages.insert(boundary, Agent::interrupted(reason, &draft, "", ""));
+                }
+            }
+            boundary = start;
+        }
+        messages.extend(recovered);
+        chat.work
+            .get_mut()
+            .context
+            .record([(messages, Usage::default())]);
+        let chat = Arc::new(chat);
         tx.commit()?;
         closing.insert(chat.id.clone(), Arc::downgrade(&chat));
         Ok((chat, snapshot))
@@ -885,15 +919,53 @@ fn transcript(
     })
 }
 
+/// A retry starts a fresh draft. Between tool calls, keep the last one
+/// until another actually starts, just as the live Agent does.
+fn interruptions(entries: &[Entry], run: &str) -> Vec<(&'static str, String)> {
+    let mut drafts = Vec::new();
+    let mut draft = String::new();
+    let mut new_call = false;
+    let mut reason = "The application closed before generation finished.";
+    for entry in entries.iter().filter(|entry| entry.run == run) {
+        match &entry.event {
+            AgentEvent::Event {
+                event: Event::Reasoning { delta },
+            } => {
+                if new_call && !delta.is_empty() {
+                    draft.clear();
+                    new_call = false;
+                }
+                draft.push_str(delta);
+            }
+            AgentEvent::Event {
+                event: Event::ContextUsed { .. } | Event::ToolFinished { .. },
+            } => new_call = true,
+            AgentEvent::Event {
+                event: Event::Continuing { .. },
+            } => {
+                drafts.push(("The output limit was reached.", std::mem::take(&mut draft)));
+            }
+            AgentEvent::Completed { .. } => return drafts,
+            AgentEvent::Stopped => reason = "Generation was stopped.",
+            AgentEvent::OutputLimit => reason = "The output limit was reached.",
+            AgentEvent::Failed { .. } => reason = "The request failed.",
+            AgentEvent::Repetition => reason = "Repeated calls were stopped.",
+            _ => {}
+        }
+    }
+    drafts.push((reason, draft));
+    drafts
+}
+
 /// Store the text of a broken exchange as an explicitly unfinished note.
 /// A partly streamed tool invocation is never model history or an instruction.
-fn recover(context: &mut Context, entries: &[Entry]) {
-    let mut turns = Vec::new();
+fn recover(turns: &mut Vec<Message>, entries: &[Entry]) {
     for sent in entries {
         let AgentEvent::Sent { prompt, .. } = &sent.event else {
             continue;
         };
         turns.push(Message::user(prompt.clone()));
+        let mut drafts = interruptions(entries, &sent.run).into_iter();
         let mut text = String::new();
         let mut completed = None;
         let mut pending = BTreeMap::new();
@@ -901,6 +973,15 @@ fn recover(context: &mut Context, entries: &[Entry]) {
         for entry in entries.iter().filter(|e| e.run == sent.run) {
             match &entry.event {
                 AgentEvent::Completed { answer } => completed = Some(answer),
+                AgentEvent::Event {
+                    event: Event::Continuing { .. },
+                } => {
+                    if let Some((reason, draft)) = drafts.next() {
+                        turns.push(Agent::interrupted(reason, &draft, &text, &receipts));
+                        text.clear();
+                        receipts.clear();
+                    }
+                }
                 AgentEvent::Event {
                     event: Event::Revisited { blocks },
                 } => {
@@ -950,14 +1031,9 @@ fn recover(context: &mut Context, entries: &[Entry]) {
         }
         if let Some(answer) = completed {
             turns.push(Message::assistant(format!("{answer}{receipts}")));
-        } else {
-            turns.push(Message::assistant(format!(
-                "[Interrupted on close. Recheck the project before continuing.]\n{text}{receipts}"
-            )));
+        } else if let Some((reason, draft)) = drafts.next() {
+            turns.push(Agent::interrupted(reason, &draft, &text, &receipts));
         }
-    }
-    if !turns.is_empty() {
-        context.record([(turns, Usage::default())]);
     }
 }
 
@@ -1465,8 +1541,23 @@ mod tests {
                 result: Some(serde_json::json!({"changed":["b1"]})),
                 error: None,
             },
+            Event::Reasoning {
+                delta: "draft before cutoff".into(),
+            },
+            Event::Continuing {
+                attempt: 1,
+                limit: 4,
+            },
+            Event::Reasoning {
+                delta: "draft before crash".into(),
+            },
             Event::Text {
                 delta: "partial reply".into(),
+            },
+            Event::ToolInput {
+                part: 0,
+                tool: Some("edit".into()),
+                delta: "unfinished arguments".into(),
             },
         ] {
             history.record(&chat, "review", AgentEvent::Event { event }, None);
@@ -1476,21 +1567,111 @@ mod tests {
         let (reopened, snapshot) = history.open(&session, Open::Current).unwrap();
         assert_eq!(snapshot.id, chat.id);
         assert!(snapshot.live.is_empty());
-        assert_eq!(snapshot.entries.len(), 7);
+        assert_eq!(snapshot.entries.len(), 11);
         assert!(
             matches!(&snapshot.entries[1].event, AgentEvent::Failed { error } if error.contains("Length"))
         );
         let working = format!("{:?}", reopened.work.lock().await.context.messages());
-        for text in ["Earlier summary", "partial reply", "b1"] {
+        for text in [
+            "Earlier summary",
+            "draft before cutoff",
+            "draft before crash",
+            "partial reply",
+            "b1",
+        ] {
             assert_eq!(working.matches(text).count(), 1, "{working}");
         }
+        assert!(!working.contains("unfinished arguments"));
+        assert!(working.contains("application closed"));
         let (new, fresh) = history.open(&session, Open::New).unwrap();
         assert!(fresh.entries.is_empty());
         assert_ne!(new.id, chat.id);
         let (_, previous) = history
             .open(&session, Open::Select(chat.id.clone()))
             .unwrap();
-        assert_eq!(previous.entries.len(), 7);
+        assert_eq!(previous.entries.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn retained_drafts_follow_their_own_request_once_and_obey_message_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.sqlite");
+        let session = chapter(&dir.path().join("chapter.khr"), 1);
+        let history = History::new(path.clone());
+        let (chat, _) = history.open(&session, Open::Current).unwrap();
+        chat.task
+            .lock()
+            .begin(&session.project(), Selection::default())
+            .unwrap();
+        let mut context = Context::default();
+        for (run, draft) in [("one", "first proposal"), ("two", "second proposal")] {
+            let sent = history.record(
+                &chat,
+                run,
+                AgentEvent::Sent {
+                    prompt: "continue".into(),
+                    model: "local".into(),
+                    selection: Selection::default(),
+                },
+                None,
+            );
+            history.record(
+                &chat,
+                run,
+                AgentEvent::Event {
+                    event: Event::Reasoning {
+                        delta: draft.into(),
+                    },
+                },
+                None,
+            );
+            history.record(
+                &chat,
+                run,
+                AgentEvent::Event {
+                    event: Event::ContextUsed { tokens: Some(1024) },
+                },
+                None,
+            );
+            // Only the second checkpoint already includes its unfinished work.
+            let note = if run == "one" {
+                Message::assistant("The request failed.")
+            } else {
+                Agent::interrupted("Generation was stopped.", draft, "", "")
+            };
+            context.record([(vec![Message::user("continue"), note], Usage::default())]);
+            let event = if run == "one" {
+                AgentEvent::Failed {
+                    error: "output limit".into(),
+                }
+            } else {
+                AgentEvent::Stopped
+            };
+            let end = history.record(&chat, run, event, Some((sent.entry.seq, context.clone())));
+            assert!(end.unsaved.is_none());
+        }
+        drop(history);
+        let history = History::new(path);
+        let (restored, _) = history.open(&session, Open::Current).unwrap();
+        let working = format!("{:?}", restored.work.lock().await.context.messages());
+        assert_eq!(working.matches("first proposal").count(), 1);
+        assert_eq!(working.matches("second proposal").count(), 1);
+        assert!(working.find("first proposal").unwrap() < working.rfind("continue").unwrap());
+        let (edited, _) = history
+            .open(
+                &session,
+                Open::Edit {
+                    source: &restored,
+                    target: "two",
+                    run: "replacement",
+                    prompt: "change direction",
+                    model: "local",
+                },
+            )
+            .unwrap();
+        let working = format!("{:?}", edited.work.lock().await.context.messages());
+        assert_eq!(working.matches("first proposal").count(), 1);
+        assert!(!working.contains("second proposal"));
     }
 
     #[test]
