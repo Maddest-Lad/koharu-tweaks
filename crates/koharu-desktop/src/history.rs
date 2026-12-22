@@ -447,9 +447,10 @@ impl History {
             // earlier requests, including late receipts, never a raw sequence slice.
             tx.execute(
                 "INSERT INTO entries(chat,seq,run,at,sent,event)
-                 SELECT ?1,e.seq,e.run,e.at,e.sent,e.event FROM entries s
-                 JOIN entries e ON e.chat=s.chat AND e.run=s.run
-                 WHERE s.chat=?2 AND s.sent=1 AND s.seq<?3",
+                 SELECT ?1,seq,run,at,sent,event FROM entries
+                 WHERE chat=?2 AND run IN (
+                     SELECT run FROM entries WHERE chat=?2 AND sent=1 AND seq<?3
+                 )",
                 params![id, source.id, cut],
             )?;
             let prior: Option<(i64, String)> = tx
@@ -611,7 +612,7 @@ impl History {
             }
         }
         if seq > checkpoint {
-            let unfinished = entries(&tx, &id, checkpoint, None)?;
+            let unfinished = entries(&tx, &id, checkpoint, None, seq)?;
             if unfinished
                 .iter()
                 .any(|item| matches!(item.event, AgentEvent::Damaged))
@@ -773,25 +774,66 @@ fn now() -> i64 {
         .as_millis() as i64
 }
 
-/// Select whole requests. A correction can arrive before the previous
-/// request's final receipt, so a range of event sequence numbers isn't enough.
-fn entries(db: &Connection, id: &str, after: i64, before: Option<i64>) -> Result<Vec<Entry>> {
-    let mut statement = db.prepare(
-        "SELECT e.seq,e.run,e.at,e.event FROM entries s JOIN entries e ON e.chat=s.chat AND e.run=s.run
-         WHERE s.chat=? AND s.sent=1 AND s.seq>? AND (?3 IS NULL OR s.seq<?3) ORDER BY e.seq")?;
+// Select the matching requests once. A self-join can scan every token of
+// a run for each token in it. Only the lower bound applies to event rows:
+// a previous request can finish after the next message was sent.
+const READ_ENTRIES: &str = "
+    SELECT seq,run,at,event FROM entries WHERE chat=?1 AND seq>?2 AND run IN (
+        SELECT run FROM entries WHERE chat=?1 AND sent=1 AND seq>?2 AND (?3 IS NULL OR seq<?3)
+    ) ORDER BY seq";
+
+fn entries(
+    db: &Connection,
+    id: &str,
+    after: i64,
+    before: Option<i64>,
+    through: i64,
+) -> Result<Vec<Entry>> {
+    let mut statement = db.prepare(READ_ENTRIES)?;
     let mut rows = statement.query(params![id, after, before])?;
-    let mut entries = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
     while let Some(row) = rows.next()? {
+        let seq = row.get(0)?;
+        let run = row.get_ref(1)?.as_str()?;
+        let event = row
+            .get_ref(3)?
+            .as_blob()
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .unwrap_or(AgentEvent::Damaged);
+        // Replay adjacent deltas as one chunk, preserving the first timestamp
+        // and the final event used to time an interruption. The ledger is intact.
+        if seq != through
+            && let Some(last) = entries.last_mut()
+            && last.run == run
+            && let (AgentEvent::Event { event: previous }, AgentEvent::Event { event: next }) =
+                (&mut last.event, &event)
+        {
+            match (previous, next) {
+                (Event::Text { delta }, Event::Text { delta: more })
+                | (Event::Reasoning { delta }, Event::Reasoning { delta: more }) => {
+                    delta.push_str(more);
+                    continue;
+                }
+                (
+                    Event::ToolInput { part, delta, .. },
+                    Event::ToolInput {
+                        part: next,
+                        tool: None,
+                        delta: more,
+                    },
+                ) if part == next => {
+                    delta.push_str(more);
+                    continue;
+                }
+                _ => {}
+            }
+        }
         entries.push(Entry {
-            seq: row.get(0)?,
-            run: row.get(1)?,
+            seq,
+            run: run.to_owned(),
             at: row.get(2)?,
-            event: row
-                .get_ref(3)?
-                .as_blob()
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(bytes).ok())
-                .unwrap_or(AgentEvent::Damaged),
+            event,
         });
     }
     Ok(entries)
@@ -836,7 +878,7 @@ fn transcript(
         id: id.clone(),
         model,
         chats,
-        entries: entries(db, id, after.unwrap_or_default(), before)?,
+        entries: entries(db, id, after.unwrap_or_default(), before, head.seq)?,
         live: head.live.iter().cloned().collect(),
         older: after.is_some(),
         through: head.seq,
@@ -972,7 +1014,7 @@ mod tests {
         let file = dir.path().join("chapter.khr");
         let db = dir.path().join("agent.sqlite3");
         let pipeline = Pipeline::new(PipelineConfig::default());
-        let (chat_id, entries) = {
+        let (chat_id, through) = {
             let history = Arc::new(History::new(db.clone()));
             let session = chapter(&file, 60);
             let (chat, _) = history.open(&session, Open::Current).unwrap();
@@ -1058,7 +1100,21 @@ mod tests {
         let session = Session::open(&file, Default::default()).unwrap();
         let (chat, snapshot) = history.open(&session, Open::Current).unwrap();
         assert_eq!(chat_id, snapshot.id);
-        assert_eq!(entries, snapshot.entries.len() as i64);
+        assert_eq!(snapshot.through, through);
+        assert_eq!(snapshot.entries.last().unwrap().seq, through);
+        assert_eq!(
+            snapshot
+                .entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry.event,
+                    AgentEvent::Event {
+                        event: Event::ToolFinished { .. }
+                    }
+                ))
+                .count(),
+            3
+        );
         assert!(snapshot.live.is_empty());
         assert!(snapshot.recovery.is_none());
         chat.task
@@ -1114,7 +1170,11 @@ mod tests {
         let (restored, previous) = history
             .open(&tools.session().lock(), Open::Select(chat_id))
             .unwrap();
-        assert_eq!(previous.entries.len() as i64, entries);
+        assert_eq!(previous.through, through);
+        assert_eq!(
+            serde_json::to_value(previous.entries).unwrap(),
+            serde_json::to_value(snapshot.entries).unwrap()
+        );
 
         // A later review advances progress. Editing that request must keep
         // the earlier work, the user's manual correction and the send selection.
@@ -1684,6 +1744,82 @@ mod tests {
         assert_eq!(snapshot.entries.len(), 1);
         assert!(empty.work.lock().await.context.messages().is_empty());
         assert_eq!(snapshot.chats.len(), 3);
+    }
+
+    #[test]
+    fn long_streams_reopen_without_rescanning_the_run_for_every_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::new(dir.path().join("chat.sqlite"));
+        let session = Session::create(dir.path().join("chapter.khr"), Default::default()).unwrap();
+        let (chat, _) = history.open(&session, Open::Current).unwrap();
+        send(&history, &chat, "review");
+        let push = |event| {
+            let update = history.record(&chat, "review", AgentEvent::Event { event }, None);
+            assert!(update.unsaved.is_none());
+            update.entry
+        };
+        for _ in 0..1024 {
+            push(Event::Reasoning {
+                delta: "考".into()
+            });
+        }
+        for (part, tool, delta) in [
+            (0, Some("view"), "{"),
+            (0, None, "}"),
+            (1, Some("edit"), "{"),
+        ] {
+            push(Event::ToolInput {
+                part,
+                tool: tool.map(str::to_owned),
+                delta: delta.into(),
+            });
+        }
+        push(Event::Text {
+            delta: "first".into(),
+        });
+        push(Event::Text {
+            delta: " second".into(),
+        });
+        let tail = push(Event::Text {
+            delta: " third".into(),
+        });
+
+        // Count SQLite instructions instead of depending on the speed of the host.
+        {
+            let db = history.db.lock();
+            let mut statement = db
+                .connection
+                .as_ref()
+                .unwrap()
+                .prepare(READ_ENTRIES)
+                .unwrap();
+            let mut rows = statement.query(params![chat.id, 0, None::<i64>]).unwrap();
+            let mut count = 0;
+            while rows.next().unwrap().is_some() {
+                count += 1;
+            }
+            drop(rows);
+            assert_eq!(count, tail.seq);
+            let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+            assert!(
+                i64::from(steps) < count * 100,
+                "{steps} steps for {count} events"
+            );
+        }
+        let (_, saved) = history.open(&session, Open::Current).unwrap();
+        assert_eq!(saved.through, tail.seq);
+        assert_eq!(saved.entries.len(), 6);
+        assert!(matches!(&saved.entries[1].event, AgentEvent::Event {
+            event: Event::Reasoning { delta }
+        } if delta == &"考".repeat(1024)));
+        assert!(matches!(&saved.entries[2].event, AgentEvent::Event {
+            event: Event::ToolInput { part: 0, tool: Some(tool), delta }
+        } if tool == "view" && delta == "{}"));
+        assert!(matches!(&saved.entries[4].event, AgentEvent::Event {
+            event: Event::Text { delta }
+        } if delta == "first second"));
+        assert_eq!(saved.entries[5].seq, tail.seq);
+        assert_eq!(saved.entries[5].at, tail.at);
     }
 
     #[test]

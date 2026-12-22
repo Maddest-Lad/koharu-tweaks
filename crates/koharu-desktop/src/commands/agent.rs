@@ -50,25 +50,26 @@ pub(crate) struct Running {
 
 /// A read never connects to a provider. Only the first read for an open
 /// project needs to reconstruct the model's working context.
-#[tauri::command]
+#[tauri::command(async)]
 #[specta::specta]
 pub fn get_agent_history(
     app: State<'_, Arc<App>>,
     session: Option<String>,
     before: Option<i64>,
 ) -> Result<Option<Transcript>> {
-    let mut project = app.project.lock();
-    let Some(project) = project.as_mut() else {
+    let mut active = app.project.lock();
+    let Some(project) = active.as_mut() else {
         return Ok(None);
     };
-    if let Some(chat) = &project.chat {
+    if let Some(chat) = project.chat.clone() {
+        drop(active);
         if session
             .as_ref()
             .is_some_and(|session| session != &chat.session)
         {
             return Ok(None);
         }
-        return Ok(Some(app.history.read(chat, before)?));
+        return Ok(Some(app.history.read(&chat, before)?));
     }
     if session.is_some() {
         return Ok(None);
@@ -99,7 +100,7 @@ pub fn get_agent_progress(
 
 /// Select a previously saved chat or create one. Only publish the new
 /// conversation after its transaction and transcript read both succeed.
-#[tauri::command]
+#[tauri::command(async)]
 #[specta::specta]
 pub fn select_agent_chat(
     app: State<'_, Arc<App>>,

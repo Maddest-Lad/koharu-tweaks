@@ -92,6 +92,54 @@ describe('Agent panel', () => {
     expect(send).not.toHaveBeenCalled()
   })
 
+  it('only formats a saved tool result when opened and reuses it during streaming', async () => {
+    const readText = vi.fn(() => 'chapter contents')
+    const result = {
+      get text() {
+        return readText()
+      },
+    }
+    const restored = snapshot([
+      sent,
+      entry(2, {
+        type: 'event',
+        event: { type: 'tool_started', tool: 'get_texts', call: 1, arguments: {} },
+      }),
+      entry(3, {
+        type: 'event',
+        event: {
+          type: 'tool_finished',
+          tool: 'get_texts',
+          call: 1,
+          result,
+          error: null,
+        },
+      }),
+    ])
+    restored.live = ['one']
+    vi.spyOn(commands, 'getAgentHistory').mockResolvedValue(restored)
+    await restoreConversation()
+    show()
+    expect(readText).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: /get_texts/ }))
+    const summary = await screen.findByText(translations.agent.result)
+    expect(readText).not.toHaveBeenCalled()
+    fireEvent.click(summary)
+    expect(await screen.findByText(/chapter contents/)).toBeVisible()
+    const renders = readText.mock.calls.length
+    act(() =>
+      receiveAgent({
+        session: 'open',
+        entry: entry(4, { type: 'event', event: { type: 'text', delta: 'Next paragraph' } }),
+        unsaved: null,
+      }),
+    )
+    expect(await screen.findByText('Next paragraph')).toBeInTheDocument()
+    expect(readText).toHaveBeenCalledTimes(renders)
+    fireEvent.click(summary)
+    await waitFor(() => expect(screen.queryByText(/chapter contents/)).not.toBeInTheDocument())
+  })
+
   it('inserts a preset alongside a draft without sending', async () => {
     const send = vi.spyOn(commands, 'runAgent')
     useConversation.setState({ prompt: 'Please keep the names.' })

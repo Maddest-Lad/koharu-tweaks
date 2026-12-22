@@ -13,7 +13,7 @@ import {
   SquarePen,
   X,
 } from 'lucide-react'
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { Choice } from '@/components/controls/Choice'
@@ -26,6 +26,7 @@ import {
   submitMessage,
   useAgentProgress,
   useConversation,
+  type Part,
   type Turn,
 } from '@/lib/agent'
 import { modelName, REASONING, vendorOf } from '@/lib/models'
@@ -555,7 +556,11 @@ function Progress({ progress }: { progress: ReviewProgress }) {
 }
 
 /** The agent's turn: its parts in order, then how it ended when not with its answer. */
-function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> }) {
+const AssistantTurn = memo(function AssistantTurn({
+  turn,
+}: {
+  turn: Extract<Turn, { role: 'assistant' }>
+}) {
   const { t } = useTranslation()
   const last = turn.parts.at(-1)
   // Something is on its way when nothing shows going on already.
@@ -626,22 +631,7 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
               { tool: part.tool },
             )}
           >
-            <pre className='max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-[10px] leading-4 wrap-anywhere whitespace-pre-wrap text-muted-foreground select-text'>
-              {JSON.stringify(part.arguments, null, 2)}
-            </pre>
-            {part.result != null && (
-              <details className='mt-1 text-[10px] text-muted-foreground'>
-                <summary className='cursor-pointer'>{t('agent.result')}</summary>
-                <pre className='max-h-52 overflow-auto rounded-md bg-muted p-2 wrap-anywhere whitespace-pre-wrap select-text'>
-                  {JSON.stringify(part.result, null, 2)}
-                </pre>
-              </details>
-            )}
-            {part.error && (
-              <p className='mt-1 text-[11px] leading-4 wrap-anywhere text-destructive select-text'>
-                {part.error}
-              </p>
-            )}
+            <ToolDetails part={part} />
           </Fold>
         ),
       )}
@@ -666,7 +656,39 @@ function AssistantTurn({ turn }: { turn: Extract<Turn, { role: 'assistant' }> })
       )}
     </div>
   )
-}
+})
+
+// A chapter read can be several megabytes. Format it only when expanded,
+// and keep the result while other parts of this turn are streaming.
+const ToolDetails = memo(function ToolDetails({ part }: { part: Extract<Part, { type: 'tool' }> }) {
+  const { t } = useTranslation()
+  const [expanded, setExpanded] = useState(false)
+  return (
+    <>
+      <pre className='max-h-40 overflow-auto rounded-md bg-muted p-2 font-mono text-[10px] leading-4 wrap-anywhere whitespace-pre-wrap text-muted-foreground select-text'>
+        {JSON.stringify(part.arguments, null, 2)}
+      </pre>
+      {part.result != null && (
+        <details
+          className='mt-1 text-[10px] text-muted-foreground'
+          onToggle={(event) => setExpanded(event.currentTarget.open)}
+        >
+          <summary className='cursor-pointer'>{t('agent.result')}</summary>
+          {expanded && (
+            <pre className='max-h-52 overflow-auto rounded-md bg-muted p-2 wrap-anywhere whitespace-pre-wrap select-text'>
+              {JSON.stringify(part.result, null, 2)}
+            </pre>
+          )}
+        </details>
+      )}
+      {part.error && (
+        <p className='mt-1 text-[11px] leading-4 wrap-anywhere text-destructive select-text'>
+          {part.error}
+        </p>
+      )}
+    </>
+  )
+})
 
 /** A folded row of the agent's turn, as Claude folds its thinking and tool calls: its label, and
  * what it holds once opened. */
