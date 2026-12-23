@@ -163,9 +163,15 @@ def run(job, folder, parent, deadline, stop):
                 details = log.read().decode("utf8", errors="replace")
             lines = [s for s in details.splitlines() if s.startswith("Error:")]
             result["reason"] = (issues or lines or [f"exit {proc.returncode}"])[0][:220]
+            # LM Studio can wrap the engine's shutdown (503) in HTTP 400.
+            shutdown = endpoint is not None and any(
+                "Engine protocol predict stream returned an error" in line
+                and "server is shutting down" in line and "unavailable_error" in line
+                for line in details.splitlines()
+            )
             if "evaluation model or context changed" in details:
                 result["state"] = "blocked"
-            elif any(t in details.lower() for t in ("connection reset", "connection refused",
+            elif shutdown or any(t in details.lower() for t in ("connection reset", "connection refused",
                      "error sending request", "timed out", "502 bad gateway", "503 service unavailable")):
                 result["state"] = "transient"
         else:

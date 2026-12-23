@@ -179,6 +179,26 @@ class BatchTests(unittest.TestCase):
                 run.execute(plan, root)
             self.assertFalse((root / "state.json").exists())
 
+    def test_wrapped_shutdown_retries_once_without_retrying_bad_requests(self):
+        import sys
+        import threading
+        import time
+
+        error = r'Error: status 400 Bad Request: {"error":"Engine protocol predict stream returned an error: '
+        shutdown = error + r'{\"code\":503,\"message\":\"server is shutting down\",\"type\":\"unavailable_error\"}"}'
+        job = dict(action="translate", target={"url": "http://example.invalid"}, limit=30,
+                   binary=sys.executable, binary_sha=file_hash(Path(sys.executable)))
+        model = {"capabilities": {"vision": True}, "instance": "test"}
+        record = {"attempts": []}
+        for message, expected in [(shutdown, "pending"), (shutdown, "blocked"),
+                                  (error + 'invalid input"}', "failed")]:
+            cmd = [sys.executable, "-c", "import sys; sys.exit(sys.argv[1])", message]
+            with tempfile.TemporaryDirectory() as tmp, patch.object(worker, "target", return_value=model), \
+                    patch.object(worker, "command", return_value=cmd):
+                result = worker.run(job, Path(tmp), None, time.time()+30, threading.Event())
+                run.finish(record, result)
+                self.assertEqual(record["state"], expected)
+
     def test_model_mismatch_never_evicts_or_loads(self):
         import time
         model = dict(key="target", url="http://localhost:1234", context=200192, load_if_idle=True)
