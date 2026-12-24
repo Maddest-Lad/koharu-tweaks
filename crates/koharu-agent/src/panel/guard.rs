@@ -14,7 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::Task;
+use super::{Task, fluency::ReviewStage};
 use crate::{failed, project, schema};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, specta::Type, PartialEq)]
@@ -42,7 +42,7 @@ pub(super) struct Guard {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-enum Focus {
+pub(crate) enum Focus {
     Selection,
     Page,
     Chapter,
@@ -66,7 +66,7 @@ impl Tool for Outline {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Page order, counts and task. Use reconsider to reopen ranges, e.g. [[2,4]]. Use scope before the first read only for an explicit page or subrange during a fluency review.".into()
+        "Inspect page order, counts and task. Only change scope when the user asks. Use chapter for the entire work, page for this page, selection for selected items, or range for specified pages. Use reconsider to reopen reviewed ranges, e.g. [[2,4]].".into()
     }
 
     fn parameters(&self) -> Value {
@@ -91,23 +91,7 @@ impl Tool for Outline {
             let mut current = task.lock();
             let mut next = current.clone();
             if let Some(scope) = args.scope {
-                if next.fluency.is_some() && !matches!(scope, Focus::Page | Focus::Range { .. }) {
-                    return Err(failed(
-                        "Use the assigned scope. Narrow a fluency review only to the original page or an explicit subrange.",
-                    ));
-                }
                 next.focus(&scene, scope).map_err(failed)?;
-                if current.fluency.is_some()
-                    && (!current.review.delivered.is_empty()
-                        || current.cursor.is_some()
-                        || !current.guard.scope.layers.is_empty()
-                        || !next.guard.scope.pages.is_subset(&current.guard.scope.pages)
-                            && !current.guard.scope.pages.is_empty())
-                {
-                    return Err(failed(
-                        "Stay in the original selection. Read the current batch with get_texts.",
-                    ));
-                }
             }
             if let Some(ranges) = args.reconsider {
                 next.reconsider(&scene, &ranges).map_err(failed)?;
@@ -162,23 +146,24 @@ impl Task {
         }
         self.guard.latest = selection;
         if self.guard.anchor.is_none() {
-            let choice =
-                if !self.guard.latest.layers.is_empty() || self.guard.latest.pages.len() > 1 {
-                    Focus::Selection
-                } else {
-                    // The editor normally selects the displayed page even for a
-                    // chapter request. Keep it as the referent for "this page".
-                    Focus::Chapter
-                };
+            // Editorial reviews cover the chapter by default. A selected
+            // bubble still identifies what the user means by "this one".
+            let choice = if self.fluency.is_none()
+                && (!self.guard.latest.layers.is_empty() || self.guard.latest.pages.len() > 1)
+            {
+                Focus::Selection
+            } else {
+                Focus::Chapter
+            };
             self.focus(scene, choice)?;
         }
         Ok(())
     }
 
-    fn focus(&mut self, scene: &Project, focus: Focus) -> Result<()> {
-        // “This page” in a review refers to the page sent with the brief,
-        // even if a follow-up reached the queue before the first read.
-        let selection = if self.fluency.is_some() {
+    pub(crate) fn focus(&mut self, scene: &Project, focus: Focus) -> Result<()> {
+        // A queued continuation before the first read still refers to
+        // the brief's page. A later retarget uses the new send snapshot.
+        let selection = if self.fluency.is_some() && self.review.delivered.is_empty() {
             self.guard.anchor.as_ref().unwrap_or(&self.guard.latest)
         } else {
             &self.guard.latest
@@ -214,6 +199,16 @@ impl Task {
                     .pages
                     .extend(scene.pages().take(end).skip(start - 1).map(|p| p.id));
             }
+        }
+        if self.guard.anchor.is_some()
+            && let Some(review) = &mut self.fluency
+        {
+            ensure!(
+                !review.turn.report_only && !review.turn.scope_fixed && review.turn.advances == 0,
+                "Choose the review scope once at the start of a message. Use get_texts for the next batch."
+            );
+            review.turn.scope_fixed = true;
+            review.set_stage(ReviewStage::Editorial);
         }
         self.guard.anchor = Some(selection.clone());
         self.deferred.retain(|id, _| scope.contains(scene, *id));

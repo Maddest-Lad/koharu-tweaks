@@ -164,6 +164,9 @@ impl Fluency {
 pub(crate) struct Turn {
     // A user-directed final check reports partial work without resuming it.
     pub(crate) report_only: bool,
+    // The next user message can redirect the review. Automatic retries
+    // and batches within the same request share the chosen scope.
+    pub(super) scope_fixed: bool,
     // A later user request may need a scan that is no longer in context.
     views: HashSet<Hash>,
     furthest: ReviewStage,
@@ -370,6 +373,14 @@ impl Task {
         });
         let mut decisions = Vec::new();
         for (&id, q) in &review.questions {
+            let scope = &self.guard.scope;
+            if !scope.includes(q.page)
+                || (!scope.layers.is_empty()
+                    && !scope.layers.contains_key(&id)
+                    && !scope.contains(scene, id))
+            {
+                continue;
+            }
             let block = scene.layer(id).ok().and_then(|l| match &l.content {
                 Content::Block(b)
                     if self.guard.scope.contains(scene, id)
@@ -786,6 +797,7 @@ impl Task {
 mod tests {
     use super::*;
     use crate::panel::{
+        guard::Focus,
         review::{Acknowledge, MarkReviewed},
         texts::{BUDGET, Read, chapter},
     };
@@ -807,9 +819,10 @@ mod tests {
                 ..Default::default()
             },
             Some(Workflow::Fluency { direct_model: None }),
-            "Review",
+            "Review the selected pages",
         )
         .unwrap();
+        task.focus(&scene, Focus::Selection).unwrap();
         let tools = Tools::new(
             Arc::new(Mutex::new(session)),
             Pipeline::new(Default::default()),
@@ -934,9 +947,10 @@ mod tests {
                 ..Default::default()
             },
             Some(Workflow::Fluency { direct_model: None }),
-            "Review",
+            "Review the selected block",
         )
         .unwrap();
+        task.focus(&scene, Focus::Selection).unwrap();
         let read = task.texts(&session, &jobs, Read::All {}, BUDGET).unwrap();
         assert_eq!(read["pages"].as_array().unwrap().len(), 1);
         let defer = || {

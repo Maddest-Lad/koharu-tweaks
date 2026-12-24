@@ -241,9 +241,11 @@ impl Task {
         // A manual correction or explicit reread can reopen a completed review.
         if !output.is_empty()
             && let Some(review) = &mut self.fluency
-            && review.stage == ReviewStage::Final
         {
-            review.stage = ReviewStage::Editorial;
+            review.turn.scope_fixed = true;
+            if review.stage == ReviewStage::Final {
+                review.stage = ReviewStage::Editorial;
+            }
         }
         answer["pages"] = Value::Array(output);
         if cursor.page < cursor.pages.len() {

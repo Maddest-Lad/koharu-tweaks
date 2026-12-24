@@ -1200,7 +1200,7 @@ mod tests {
             .for_chat(chat.task.clone());
             let model = MockCompletionModel::from_stream_turns([
                 vec![
-                    Stream::tool_call("1", "set_stage", json!({"stage":"editorial"})),
+                    Stream::tool_call("1", "get_project", json!({"scope":"selection"})),
                     Stream::final_response_with_default_usage(),
                 ],
                 vec![
@@ -1289,7 +1289,7 @@ mod tests {
             )
             .unwrap();
         let fresh = progress(&branch);
-        assert_eq!(fresh["total"], 1);
+        assert_eq!(fresh["total"], 3);
         assert_eq!(fresh["reviewed"], json!([]));
         assert_eq!(fresh["editorial"]["stage"], "editorial");
         assert_eq!(fresh["editorial"]["decisions"], json!([]));
