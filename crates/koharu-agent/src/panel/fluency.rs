@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use koharu_pipeline::Translations;
-use koharu_scene::{Bounds, Content, Edit, Hash, LayerId, Op, PageId, Project, Role};
+use koharu_scene::{Bounds, Content, Edit, Hash, LayerId, Op, PageId, Project};
 use rig_core::{
     completion::message::ToolResultContent,
     tool::{Tool, ToolContext, ToolExecutionError},
@@ -286,10 +286,11 @@ impl Task {
     pub(super) fn check_translations(&self, scene: &Project, edit: &Edit) -> Result<()> {
         let review = self.fluency.as_ref().context("no active fluency review")?;
         ensure!(
-            matches!(
-                review.stage,
-                ReviewStage::Editorial | ReviewStage::Reconciliation
-            ),
+            !review.turn.report_only
+                && matches!(
+                    review.stage,
+                    ReviewStage::Editorial | ReviewStage::Reconciliation
+                ),
             "Use set_stage to enter editorial or reconciliation before editing."
         );
         let mut targets = BTreeSet::new();
@@ -308,15 +309,19 @@ impl Task {
                 bail!("Not a translation: {name}")
             };
             ensure!(
-                block.role == Role::Text
-                    && scene.locked_at(id).is_none()
-                    && block.translation.as_ref().is_some_and(|t| !t
-                        .content
-                        .text()
-                        .trim()
-                        .is_empty())
-                    && !block.source.content.text().trim().is_empty(),
-                "Skip {name}. Only existing, unlocked dialogue or narration translations can be edited."
+                scene.locked_at(id).is_none(),
+                "Skip {name}. The block or a parent layer is locked. No edits applied."
+            );
+            ensure!(
+                !block.source.content.text().trim().is_empty(),
+                "Skip {name}. Source text is missing. No edits applied."
+            );
+            ensure!(
+                block
+                    .translation
+                    .as_ref()
+                    .is_some_and(|t| !t.content.text().trim().is_empty()),
+                "Skip {name}. There is no existing translation to edit. No edits applied."
             );
             if let Some(q) = review.questions.get(&id)
                 && q.settled_this_turn
@@ -639,7 +644,7 @@ impl Tool for EditTranslations {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Replace existing English translations by block (b1 etc.) in a single undo step. Include only changed lines.".into()
+        "Replace existing English translations, including SFX, by block (b1 etc.) in a single undo step. Include only changed, unlocked lines.".into()
     }
     fn parameters(&self) -> Value {
         schema::<Self::Args>()

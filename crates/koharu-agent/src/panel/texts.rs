@@ -39,7 +39,7 @@ impl Tool for GetTexts {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Read source and translations in story order. Use {} for the default read (current batch in fluency, otherwise all pages), or start and end for an inclusive 1-based range. Supply both bounds together. Only copy a cursor from next.".into()
+        "Read source and translations in story order. The sfx flag identifies a sound effect. Only locked indicates a layer lock. Use {} for the default read (current batch in fluency, otherwise all pages), or start and end for an inclusive 1-based range. Supply both bounds together. Only copy a cursor from next.".into()
     }
 
     fn parameters(&self) -> Value {

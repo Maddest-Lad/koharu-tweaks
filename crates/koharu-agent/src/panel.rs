@@ -315,7 +315,15 @@ impl Task {
                     value["task"]["refresh_order_before_marking"] = true.into();
                 }
                 if self.tracking() {
-                    let mut progress = serde_json::to_value(self.progress(scene, translations)?)?;
+                    let progress = self.progress(scene, translations)?;
+                    // Reconsidering pages can reopen a finished review. The edit
+                    // guard must use the same stage as the tools we offer.
+                    if let (Some(review), Some(status)) = (&mut self.fluency, &progress.editorial)
+                        && !review.turn.report_only
+                    {
+                        review.set_stage(status.stage);
+                    }
+                    let mut progress = serde_json::to_value(progress)?;
                     if let Some(review) = progress["editorial"].as_object_mut() {
                         review.remove("direct_model");
                     }

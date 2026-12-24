@@ -1094,6 +1094,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fluency_reopens_sfx_and_respects_real_locks_in_both_modes() {
+        use crate::panel::{
+            fluency::EditTranslations, guard::Outline, review::MarkReviewed, texts,
+        };
+        use crate::{Selection, Workflow};
+
+        let (_dir, tools) = open();
+        let page = add_page(&tools, 100, 100);
+        let add = |index: usize, role: &str, locked: bool| {
+            json!({"op":"add_layer","page":page,"index":index,"layer":{
+                "kind":"block","role":role,"locked":locked,
+                "source":{"content":[{"insert":"プッ"}]},
+                "translation":{"content":[{"insert":"Pfft"}]}
+            }})
+        };
+        tools
+            .session
+            .lock()
+            .apply(koharu_scene::Edit {
+                label: "Sample".into(),
+                ops: serde_json::from_value(json!([
+                    add(0, "text", false),
+                    add(1, "sfx", false),
+                    add(2, "sfx", true)
+                ]))
+                .unwrap(),
+            })
+            .unwrap();
+        let scene = tools.session.lock().project();
+        let mut task = Task::default();
+        task.submit(
+            &scene,
+            Selection::default(),
+            Some(Workflow::Fluency { direct_model: None }),
+            "Review",
+        )
+        .unwrap();
+        let task = Arc::new(Mutex::new(task));
+        let tools = tools.for_chat(task.clone());
+        let mut ctx = tools.tool_context();
+        let rows = texts::GetTexts
+            .call(&mut ctx, texts::Read::All {})
+            .await
+            .unwrap();
+        let blocks = &rows["pages"][0]["blocks"];
+        assert_eq!(blocks[1]["sfx"], true);
+        assert!(blocks[1].get("locked").is_none());
+        assert_eq!(blocks[2]["locked"], true);
+        let mark = serde_json::from_value(json!({"reviewed":[[1,1]]})).unwrap();
+        let done = MarkReviewed.call(&mut ctx, mark).await.unwrap();
+        assert_eq!(done["stage"], "final");
+
+        task.lock()
+            .submit(&scene, Selection::default(), None, "Fix the SFX")
+            .unwrap();
+        let retry = serde_json::from_value(json!({"reconsider":[[1,1]]})).unwrap();
+        let status = Outline.call(&mut ctx, retry).await.unwrap();
+        assert_eq!(
+            status["task"]["progress"]["editorial"]["stage"],
+            "editorial"
+        );
+        let rewrite = |other: &str| {
+            serde_json::from_value(json!({"label":"Polish","edits":[
+                {"block":"b2","text":"*Pfft*"},{"block":other,"text":"Ha!"}
+            ]}))
+            .unwrap()
+        };
+        assert!(
+            EditTranslations
+                .call(&mut ctx, rewrite("b3"))
+                .await
+                .is_err()
+        );
+        let change = EditTranslations
+            .call(&mut ctx, rewrite("b1"))
+            .await
+            .unwrap();
+        assert_eq!(change["changed"].as_array().unwrap().len(), 2);
+
+        let scene = tools.session.lock().project();
+        task.lock()
+            .submit(
+                &scene,
+                Selection::default(),
+                Some(Workflow::General),
+                "Check again",
+            )
+            .unwrap();
+        let rows = texts::GetTexts
+            .call(&mut ctx, texts::Read::All {})
+            .await
+            .unwrap();
+        assert_eq!(rows["pages"][0]["blocks"][1]["translation"], "*Pfft*");
+        let edit = |layer: &str| json!({"label":"SFX","ops":[{"op":"set_text","layer":layer,"text":"*Pff*"}]});
+        assert!(Panel(Edit).call(&mut ctx, edit("b3")).await.is_err());
+        let change = Panel(Edit).call(&mut ctx, edit("b2")).await.unwrap();
+        assert_eq!(change, json!({"changed":["b2"]}));
+    }
+
+    #[tokio::test]
     async fn fluency_page_request_stays_with_the_brief_after_interruption() {
         use crate::{Selection, Workflow, panel::guard::Outline};
         let (_dir, session) = crate::panel::texts::chapter();
