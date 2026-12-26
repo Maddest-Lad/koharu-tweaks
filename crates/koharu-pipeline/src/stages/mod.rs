@@ -10,6 +10,7 @@ pub(crate) mod recognize;
 pub(crate) mod translate;
 
 use std::{
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -149,6 +150,12 @@ pub(crate) struct Task {
 #[derive(Debug, thiserror::Error)]
 #[error(transparent)]
 pub(crate) struct Failed(pub(crate) anyhow::Error);
+
+/// The pages of a task on which some blocks couldn't be read, and why. What was
+/// read is written, and their runs go past it.
+#[derive(Debug, thiserror::Error)]
+#[error("some blocks couldn't be read")]
+pub(crate) struct Unread(pub(crate) BTreeMap<PageId, String>);
 
 /// A stage's end once its run stopped, which isn't a failure.
 #[derive(Debug, thiserror::Error)]

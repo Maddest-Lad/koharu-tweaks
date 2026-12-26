@@ -46,13 +46,14 @@ impl PaddleOcrVl {
         Ok(Self(koharu_llm::connect(MODEL, SIZE).await?))
     }
 
-    /// The text of each of a page's `crops`.
-    pub(super) async fn read(&self, crops: Crops) -> Result<Texts> {
+    /// The text of each of a page's `crops`. The model can fail on one, such as
+    /// by writing bytes that aren't UTF-8, and read the next.
+    pub(super) async fn read(&self, crops: Crops) -> Texts {
         let mut texts = Vec::with_capacity(crops.len());
         for (block, crop) in crops {
-            texts.push((block, self.text(crop).await?));
+            texts.push((block, self.text(crop).await));
         }
-        Ok(texts)
+        texts
     }
 
     async fn text(&self, crop: DynamicImage) -> Result<String> {
