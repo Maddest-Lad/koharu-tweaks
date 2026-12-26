@@ -646,6 +646,7 @@
         "mangaInstructions": "Translate into lively, concise, publication-ready English for manga. Carry dialogue across neighboring bubbles and page turns in the order given. Keep formal speech, casual banter and inner thoughts distinct. Let each reply make sense as a reply, preserving subtext, jokes and emotional force. Prefer an idiomatic English expression to a literal Japanese construction. No commentary, Markdown or decorative asterisks.\n\nRead the source independently. Check who acts on whom, quoted or imagined speech, the speaker vs. the addressee, direction of movement, tense, conditions, negation and cause. Infer omitted subjects only when supported. Treat personal names, ranks, relationships and places consistently across the story. If the OCR conflicts with the scene, use the page when available. Keep real ambiguity. Preserve numbers, URLs and non-dialogue marks. Keep each line short and in its own bubble.\n\n• Plot, setting and current scene —\n• Characters, relationships, pronouns and voice (one line each) —\n• Preferred names, titles and recurring terms —\n• Localization choices, spellings and lines to preserve —",
         "reasoning": "Reasoning",
         "reasoningDescription": "Use model reasoning during translation.",
+        "reasoningLimited": "Up to 3,000 tokens per page",
         "targetLanguageDescription": "Choose the language to translate text into.",
         "vision": "Vision",
         "visionDescription": "Feed page images to the LLM during translation."

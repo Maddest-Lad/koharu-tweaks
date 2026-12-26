@@ -638,6 +638,7 @@
         "insertManga": "만화 영어 번역 지침 삽입",
         "reasoning": "추론",
         "reasoningDescription": "번역할 때 모델 추론을 사용합니다.",
+        "reasoningLimited": "페이지당 최대 3,000토큰",
         "targetLanguageDescription": "텍스트를 번역할 언어를 선택합니다.",
         "vision": "비전",
         "visionDescription": "번역할 때 LLM에 페이지 이미지를 입력합니다."

@@ -638,6 +638,7 @@
         "insertManga": "插入漫畫英譯提示詞",
         "reasoning": "推理",
         "reasoningDescription": "翻譯時使用模型推理。",
+        "reasoningLimited": "每頁最多 3,000 個 token",
         "targetLanguageDescription": "選擇文字要翻譯成的語言。",
         "vision": "視覺",
         "visionDescription": "翻譯時將頁面影像輸入給 LLM。"

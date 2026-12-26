@@ -638,6 +638,7 @@
         "insertManga": "Insérer les consignes pour le manga en anglais",
         "reasoning": "Raisonnement",
         "reasoningDescription": "Utiliser le raisonnement du modèle pendant la traduction.",
+        "reasoningLimited": "Jusqu’à 3 000 jetons par page",
         "targetLanguageDescription": "Choisissez la langue dans laquelle traduire le texte.",
         "vision": "Vision",
         "visionDescription": "Transmettre les images des pages au LLM pendant la traduction."

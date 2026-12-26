@@ -638,6 +638,7 @@
         "insertManga": "İngilizce manga çevirisi yönergelerini ekle",
         "reasoning": "Akıl yürütme",
         "reasoningDescription": "Çeviri sırasında model akıl yürütmesini kullanır.",
+        "reasoningLimited": "Sayfa başına en fazla 3.000 token",
         "targetLanguageDescription": "Metnin çevrileceği dili seçin.",
         "vision": "Görsel",
         "visionDescription": "Çeviri sırasında sayfa görsellerini LLM'ye iletir."

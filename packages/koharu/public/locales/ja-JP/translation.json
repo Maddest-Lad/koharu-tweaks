@@ -638,6 +638,7 @@
         "insertManga": "漫画の英訳用の指示を挿入",
         "reasoning": "推論",
         "reasoningDescription": "翻訳時にモデルの推論を使用します。",
+        "reasoningLimited": "1ページあたり最大3,000トークン",
         "targetLanguageDescription": "テキストの翻訳先言語を選択します。",
         "vision": "ビジョン",
         "visionDescription": "翻訳時にページ画像をLLMへ入力します。"
