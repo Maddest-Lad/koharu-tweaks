@@ -132,6 +132,7 @@ impl Scope {
 impl Task {
     pub fn begin(&mut self, scene: &Project, selection: Selection) -> Result<()> {
         self.observe(scene)?;
+        self.revisit();
         self.review.order = scene.pages().map(|p| p.id).collect();
         // A very first message may have waited behind a write that removed
         // the selection. Reject that request without poisoning the next one.

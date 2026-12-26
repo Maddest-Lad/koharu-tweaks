@@ -55,8 +55,8 @@ pub struct TranslatorConfig {
     pub vision: bool,
     /// How much the model reasons before it answers: off, or one of rig's
     /// portable levels after OpenAI's `reasoning_effort`, written as one word;
-    /// the model's own default when unset. rig refuses off for a model that
-    /// can't stop reasoning.
+    /// the model's own default when unset, up to a limit on LM Studio. rig
+    /// refuses off for a model that can't stop reasoning.
     #[serde(with = "koharu_llm::reasoning")]
     #[specta(type = Option<String>)]
     pub reasoning: Option<Reasoning>,

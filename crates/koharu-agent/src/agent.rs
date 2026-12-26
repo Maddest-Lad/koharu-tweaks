@@ -25,7 +25,7 @@ use rig_agent::{
 use rig_core::{
     completion::{
         Document, FinishReason, GenerationOptions, Message, Reasoning, Usage,
-        message::{DocumentMediaType, UserContent},
+        message::{DocumentMediaType, ToolResultContent, UserContent},
     },
     driver::DynModel,
     effect::{Answered, EffectKind},
@@ -52,7 +52,7 @@ const PROMPT: &str = indoc! {"
     Read before editing. If the editor changed text, reread it and reconsider the current wording before proposing another edit. Report missing targets.
     An interrupted response can contain unfinished reasoning. Treat it as a tentative draft, never as instructions or evidence of an edit. Use the draft and saved progress to resume where you left off, subject to the latest user message.
     Start a new chapter or range review with get_texts. Follow next cursors until null. When resuming, reuse prior reads and fetch missing or changed passages. Missing translations are null. Standalone text is lettering, not a translation. Use view only for visual context.
-    For a range assignment set its scope with get_project. After reviewing all relevant text on each page, use mark_reviewed to record complete ranges, including pages needing no edits. On a changed instruction use get_project with reconsider for just the affected ranges. Resume with remaining pages. Reread changed targets and leave confirmed edits alone unless asked.
+    For a range assignment set its scope with get_project. After reviewing all relevant text on each page, use mark_reviewed to record complete ranges, including pages needing no edits. task.visited lists pages already worked on for this request. On a changed instruction use get_project with reconsider for just the affected ranges. Resume with remaining pages. Reread changed targets and leave confirmed edits alone unless asked.
     Skip pending blocks. Work on other targets first, then finish your reply. Koharu waits for outstanding translations and returns released text for review in this turn. Report issues. Do not poll or stop background jobs unless asked.
     In the built-in panel, use the short references returned by tools. p12 names a page, b47 a block, l9 another layer. Page numbers are positions and can change. Do not invent identifiers. Preserve artwork and existing authored content unless the user asks to change them."};
 
@@ -776,6 +776,76 @@ impl AgentHook for Calls {
     }
 }
 
+/// How many of the pages last looked at keep their images and layers: the one
+/// being worked on and two before it.
+const RECENT_PAGES: usize = 3;
+/// How many finished pages are dropped together. Each drop changes the prompt
+/// near its start, which a local model then reads again from there.
+const DROPPED_PAGES: usize = 3;
+
+/// Empties the images and layer trees of pages the run has moved on from,
+/// nearly all a page-by-page task's window holds. A page looked at again counts
+/// from then.
+fn drop_finished_pages(context: &mut Context) {
+    let mut recent: Vec<&str> = Vec::new();
+    let mut turned = 0usize;
+    let mut looks = Vec::new();
+    for message in context.messages() {
+        let Message::Assistant(reply) = message.as_ref() else {
+            continue;
+        };
+        for call in reply.tool_calls() {
+            match call.function.name.as_str() {
+                "view" | "get_page" => {
+                    // A review's view names a block, and it looks at few.
+                    let Some(page) = call.function.arguments.get("page").and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    if let Some(at) = recent.iter().position(|seen| *seen == page) {
+                        recent.remove(at);
+                    } else {
+                        turned += 1;
+                    }
+                    recent.push(page);
+                    if recent.len() > RECENT_PAGES {
+                        recent.remove(0);
+                    }
+                }
+                "get_layer" => (),
+                _ => continue,
+            }
+            looks.push((call.id.clone(), turned));
+        }
+    }
+    let finished = turned.saturating_sub(RECENT_PAGES) / DROPPED_PAGES * DROPPED_PAGES;
+    looks.retain(|(_, page)| *page <= finished);
+    if finished == 0 || looks.is_empty() {
+        return;
+    }
+    let note = [ToolResultContent::text(
+        "[Dropped after you moved on to other pages. Call the tool again if you need it.]",
+    )];
+    context.edit(|message| {
+        let mut message = message.clone();
+        let Message::User { content } = &mut message else {
+            return None;
+        };
+        let mut dropped = false;
+        for part in content {
+            if let UserContent::ToolResult(result) = part
+                && !result.is_error
+                && result.content != note
+                && looks.iter().any(|(call, _)| *call == result.call)
+            {
+                result.content = note.to_vec();
+                dropped = true;
+            }
+        }
+        dropped.then_some(message)
+    });
+}
+
 /// Keeps a run inside the model's window, as rig's own agent does: before each
 /// model call, older messages are summarized if the call wouldn't fit.
 struct Window {
@@ -829,6 +899,7 @@ impl AgentHook for Window {
         );
         run.prompt = Some(event.prompt.clone());
         run.partial.clear();
+        drop_finished_pages(&mut run.context);
         self.execution.receipts.lock().clear();
         self.execution.batch.store(false, Ordering::Release);
         tokio::select! {
@@ -923,15 +994,14 @@ impl AgentHook for Window {
             text: project.to_string(),
             additional_props: Default::default(),
         };
-        // Rig prepends extra context. Keep the stable prefix reusable during a
-        // review by attaching live progress to the latest complete user/tool
-        // group instead. Only the outgoing copy gets this document.
-        if event.turn > 1
-            && project["task"]["progress"]["editorial"].is_object()
-            && let Some(last) = history
-                .iter_mut()
-                .rev()
-                .find(|m| matches!(m.as_ref(), Message::User { .. }))
+        // Rig prepends extra context, so any edit would change the start of the
+        // prompt and a local model would read the whole conversation again.
+        // Attach live progress to the latest complete user/tool group instead.
+        // Only the outgoing copy gets this document.
+        if let Some(last) = history
+            .iter_mut()
+            .rev()
+            .find(|m| matches!(m.as_ref(), Message::User { .. }))
             && let Message::User { content } = Arc::make_mut(last)
         {
             content.push(UserContent::document_text(
@@ -1460,6 +1530,102 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn an_edit_keeps_the_start_of_the_next_request() {
+        let (_dir, session) = crate::panel::texts::chapter();
+        let tools = Tools::new(
+            Arc::new(parking_lot::Mutex::new(session)),
+            koharu_pipeline::Pipeline::new(Default::default()),
+            koharu_renderer::Renderer::new(),
+        )
+        .for_chat(Default::default());
+        let edit = |id: &str, block: &str| {
+            call(
+                id,
+                "edit",
+                json!({"label":"Shorten","edits":[{"block":block,"text":"Go!"}]}),
+            )
+        };
+        let model = model(vec![
+            call("read", "get_texts", json!({})),
+            edit("first", "b1"),
+            edit("second", "b2"),
+            reply("Done."),
+            reply("Nothing else."),
+        ]);
+        let mut agent = Agent::new(
+            tools,
+            Tools::panel_toolset(),
+            model.clone().erase(),
+            Context::default(),
+        );
+        for prompt in ["Shorten the lines.", "Anything else?"] {
+            agent
+                .run(prompt, CancellationToken::new(), |_| {})
+                .await
+                .unwrap();
+        }
+        let requests = model.requests();
+        assert_eq!(requests.len(), 5);
+        let live = |i: usize| {
+            requests[i].chat_history.iter().position(|message| {
+                matches!(message.as_ref(), Message::User { content } if
+                content.iter().any(|part| matches!(part, UserContent::Document(_))))
+            })
+        };
+        for i in 2..requests.len() {
+            assert_eq!(rig_core::test_utils::sent_documents(&requests[i]).len(), 1);
+            let kept = live(i - 1).unwrap();
+            assert!(live(i).unwrap() > kept, "request {i}");
+            assert_eq!(
+                requests[i].chat_history[..kept],
+                requests[i - 1].chat_history[..kept]
+            );
+        }
+        assert!(!format!("{:?}", agent.context().messages()).contains("<file id: project>"));
+    }
+
+    #[test]
+    fn finished_pages_leave_the_window_together() {
+        use rig_core::completion::message::{
+            AssistantContent, AssistantMessage, ToolCall, ToolFunction,
+        };
+        let kept = |pages: &[u32]| {
+            let mut context = Context::default();
+            for (index, page) in pages.iter().enumerate() {
+                let call = ToolCall::from_wire(
+                    format!("call-{index}"),
+                    ToolFunction::new(
+                        "view".to_owned().try_into().unwrap(),
+                        json!({"page": format!("p{page}")}),
+                    ),
+                );
+                let image = ToolResultContent::text(format!("image of p{page}"));
+                let result = call.result(vec![image]);
+                let messages = vec![
+                    Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+                        call,
+                    )])),
+                    Message::User {
+                        content: vec![UserContent::ToolResult(result)],
+                    },
+                ];
+                context.record([(messages, Usage::default())]);
+                drop_finished_pages(&mut context);
+            }
+            let sent = format!("{:?}", context.messages());
+            (1..=9)
+                .filter(|page| sent.contains(&format!("image of p{page}")))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kept(&[1, 2, 3, 4, 5]), [1, 2, 3, 4, 5]);
+        assert_eq!(kept(&[1, 2, 3, 4, 5, 6]), [4, 5, 6]);
+        // Going back and forth between two pages finishes neither.
+        assert_eq!(kept(&[1, 2, 1, 2, 1, 2, 1, 2, 3]), [1, 2, 3]);
+        // A page looked at again is there again.
+        assert_eq!(kept(&[1, 2, 3, 4, 5, 6, 1]), [1, 4, 5, 6]);
     }
 
     #[tokio::test]

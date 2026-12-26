@@ -333,7 +333,12 @@ function TranslatorOptions({
         <Choice
           value={reasoning}
           choices={Object.fromEntries([
-            ['default', t('inference.providerDefault')],
+            [
+              'default',
+              vendorOf(value.model ?? '') === 'lmstudio'
+                ? t('settings.pipeline.translator.reasoningLimited')
+                : t('inference.providerDefault'),
+            ],
             ...REASONING.map((level) => [level, t(`reasoning.${level}`)]),
           ])}
           label={t('settings.pipeline.translator.reasoning')}

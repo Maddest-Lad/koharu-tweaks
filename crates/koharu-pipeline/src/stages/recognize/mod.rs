@@ -7,15 +7,17 @@
 mod model;
 mod paddle_ocr_vl;
 
+use std::collections::BTreeMap;
+
 use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage};
-use koharu_scene::{LayerId, Op, Rect};
+use koharu_scene::{LayerId, Op, PageId, Rect};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::{Instrument as _, info_span};
 
 pub use self::model::Recognizer;
 use self::{model::Model, paddle_ocr_vl::PaddleOcrVl};
-use super::{Member, Task, action, key, writable};
+use super::{Member, Task, Unread, action, key, writable};
 use crate::{PipelineConfig, Stage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -28,8 +30,8 @@ pub struct RecognizerConfig {
 /// A page's blocks, each with the scan inside its frame.
 type Crops = Vec<(LayerId, DynamicImage)>;
 
-/// A page's blocks, each with its text.
-type Texts = Vec<(LayerId, String)>;
+/// A page's blocks, each with its text, or why it couldn't be read.
+type Texts = Vec<(LayerId, anyhow::Result<String>)>;
 
 /// What the GPU thread makes of the pages' crops.
 enum Reading {
@@ -75,7 +77,7 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
                 texts.len(),
                 images.len()
             );
-            let mut read = blocks.into_iter().zip(texts);
+            let mut read = blocks.into_iter().zip(texts.into_iter().map(Ok));
             let texts: Vec<Texts> = counts
                 .into_iter()
                 .map(|count| read.by_ref().take(count).collect())
@@ -83,10 +85,11 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
             Ok(Reading::Done(texts))
         })
         .await?;
+    let mut unread = BTreeMap::new();
     match reading {
         Reading::Done(texts) => {
             for (member, texts) in members.iter().zip(texts) {
-                write(member, model, texts).await?;
+                write(member, model, texts, &mut unread).await?;
             }
         }
         // It takes so long over a page that each is written as it's read, and
@@ -96,24 +99,69 @@ pub(crate) async fn recognize(task: &Task, config: &PipelineConfig) -> anyhow::R
             for (member, crops) in members.iter().zip(crops) {
                 let span = info_span!("ocr", crops = crops.len());
                 let texts = tokio::select! {
-                    texts = ocr.read(crops).instrument(span) => texts?,
+                    texts = ocr.read(crops).instrument(span) => texts,
                     () = member.cancel.cancelled() => continue,
                 };
-                write(member, model, texts).await?;
+                write(member, model, texts, &mut unread).await?;
             }
         }
     }
-    Ok(())
+    if unread.is_empty() {
+        return Ok(());
+    }
+    Err(Unread(unread).into())
 }
 
-/// Writes the `texts` `model` read on `member`'s page to their blocks.
-async fn write(member: &Member, model: Recognizer, texts: Texts) -> anyhow::Result<()> {
+/// Whether `text` ends in a few characters over and over, which a recognizer
+/// writes when it loses its place, and which sets the translator off too. One
+/// character repeated is a scream or a row of dots, which is lettering.
+fn runs_on(text: &str) -> bool {
+    /// The fewest characters and turns of a pattern that aren't lettering.
+    const LENGTH: usize = 24;
+    const TURNS: usize = 4;
+    let text: Vec<char> = text.trim_end().chars().collect();
+    (2..=text.len() / TURNS).any(|pattern| {
+        let start = text.len().checked_sub(LENGTH.max(TURNS * pattern));
+        start.is_some_and(|start| {
+            let end = &text[start..];
+            end[pattern..] == end[..end.len() - pattern] && end.iter().any(|c| *c != end[0])
+        })
+    })
+}
+
+/// Writes the `texts` `model` read on `member`'s page to their blocks. A block
+/// it couldn't read keeps what it had, and puts its page in `unread`.
+async fn write(
+    member: &Member,
+    model: Recognizer,
+    texts: Texts,
+    unread: &mut BTreeMap<PageId, String>,
+) -> anyhow::Result<()> {
+    let count = texts.len();
+    let mut read = Vec::with_capacity(count);
+    let mut problem = None;
+    for (block, text) in texts {
+        match text {
+            Ok(text) if runs_on(&text) => {
+                problem = Some("the model kept repeating itself".to_owned());
+            }
+            Ok(text) => read.push((block, text)),
+            Err(error) => problem = Some(format!("{error:#}")),
+        }
+    }
+    if let Some(problem) = problem {
+        let missed = count - read.len();
+        unread.insert(
+            member.page,
+            format!("{missed} of {count} blocks couldn't be read: {problem}"),
+        );
+    }
     member
         .apply(Stage::Recognize, move |session| {
             let project = session.project();
             let name = model.to_string();
             let mut ops = Vec::new();
-            for (block, text) in texts {
+            for (block, text) in read {
                 if writable(&project, block).is_none() {
                     continue;
                 }
@@ -211,5 +259,24 @@ fn blank(crop: &mut RgbImage, rect: Rect, own: LayerId, masks: &[(LayerId, Rect,
         if others.get_pixel(x, y)[0] != 0 && mine.get_pixel(x, y)[0] == 0 {
             *pixel = Rgb(median);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runs_on;
+
+    #[test]
+    fn a_reading_that_loops_isnt_lettering() {
+        // Hayai's and Baberu's readings of one Chinese caption end so.
+        assert!(runs_on(&format!("魔術の{}魔", "魔術師、".repeat(7))));
+        assert!(runs_on(&"這樣。\n".repeat(25)));
+        for lettering in [
+            "ドキドキドキドキ",
+            "あはははははははははははははははははははははははは",
+        ] {
+            assert!(!runs_on(lettering));
+        }
+        assert!(!runs_on(&format!("想不出好点子{}", "、".repeat(78))));
     }
 }

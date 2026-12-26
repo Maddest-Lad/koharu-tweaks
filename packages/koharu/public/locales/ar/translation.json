@@ -638,6 +638,7 @@
         "insertManga": "إدراج تعليمات ترجمة المانغا إلى الإنجليزية",
         "reasoning": "التفكير",
         "reasoningDescription": "استخدام تفكير النموذج أثناء الترجمة.",
+        "reasoningLimited": "حتى 3,000 رمز لكل صفحة",
         "targetLanguageDescription": "اختر اللغة التي تُترجم إليها النصوص.",
         "vision": "الرؤية",
         "visionDescription": "تزويد النموذج اللغوي بصور الصفحات أثناء الترجمة."

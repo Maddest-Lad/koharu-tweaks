@@ -638,6 +638,7 @@
         "insertManga": "Inserir instruções de mangá em inglês",
         "reasoning": "Raciocínio",
         "reasoningDescription": "Usa o raciocínio do modelo durante a tradução.",
+        "reasoningLimited": "Até 3.000 tokens por página",
         "targetLanguageDescription": "Escolha o idioma para o qual o texto será traduzido.",
         "vision": "Visão",
         "visionDescription": "Fornece imagens das páginas ao LLM durante a tradução."

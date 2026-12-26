@@ -638,6 +638,7 @@
         "insertManga": "Chèn hướng dẫn dịch manga sang tiếng Anh",
         "reasoning": "Suy luận",
         "reasoningDescription": "Cho phép mô hình suy luận khi dịch.",
+        "reasoningLimited": "Tối đa 3.000 token mỗi trang",
         "targetLanguageDescription": "Chọn ngôn ngữ cho bản dịch.",
         "vision": "Đọc hình ảnh",
         "visionDescription": "Gửi kèm ảnh trang truyện cho mô hình ngôn ngữ khi dịch."

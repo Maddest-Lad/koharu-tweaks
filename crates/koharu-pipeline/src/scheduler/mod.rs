@@ -28,7 +28,7 @@ use crate::{
     Event, Outcome, PipelineConfig, RunId, Stage,
     event::Events,
     gpu::{Gpu, Key, Turn},
-    stages::{self, Failed, Inputs, Member, Task, translate::Conversations},
+    stages::{self, Failed, Inputs, Member, Task, Unread, translate::Conversations},
 };
 
 /// Pages admitted and not yet written: one reading its input, one on the
@@ -186,12 +186,16 @@ impl Scheduler {
             .expect("every task is recorded when it starts");
         let runs = self.runs.len();
         match result {
-            Ok(()) => self.leave(&task, None),
+            Ok(()) => self.leave(&task, |_| None),
             Err(error) => {
-                let reason = format!("{} failed: {error:#}", task.stage);
-                match error.is::<Failed>() {
-                    true => self.leave(&task, Some(&reason)),
-                    false => self.fail(&task, &reason),
+                let failed =
+                    |error: &dyn std::fmt::Display| format!("{} failed: {error:#}", task.stage);
+                if let Some(Unread(pages)) = error.downcast_ref() {
+                    self.leave(&task, |page| pages.get(&page).map(|reason| failed(reason)));
+                } else if error.is::<Failed>() {
+                    self.leave(&task, |_| Some(failed(&error)));
+                } else {
+                    self.fail(&task, &failed(&error));
                 }
             }
         }
@@ -200,22 +204,22 @@ impl Scheduler {
         }
     }
 
-    /// `task`'s jobs leave their runs, finished or failed for `reason`, and a
-    /// run ends with its last.
-    fn leave(&mut self, task: &Running, reason: Option<&str>) {
+    /// `task`'s jobs leave their runs, finished or failed for the `reason` of
+    /// their page, and a run ends with its last.
+    fn leave(&mut self, task: &Running, reason: impl Fn(PageId) -> Option<String>) {
         for mut run in std::mem::take(&mut self.runs) {
             for &(id, job) in &task.jobs {
                 if id == run.id
                     && let Some(Job { page, stage, .. }) = run.graph.remove_node(job)
                 {
                     let run = id;
-                    self.emit(match reason {
+                    self.emit(match reason(page) {
                         None => Event::Finished { run, page, stage },
                         Some(reason) => Event::Failed {
                             run,
                             page,
                             stage,
-                            reason: reason.to_owned(),
+                            reason,
                         },
                     });
                 }

@@ -7,7 +7,7 @@ use anyhow::{Context as _, Result};
 use rig_core::{
     catalog::ModelSpec,
     completion::{Message, Reasoning, Usage},
-    conversation::Conversation,
+    conversation::{Author, Conversation},
     driver::DynModel,
     operation::Completion,
 };
@@ -49,6 +49,13 @@ impl Context {
                 self.count = usage.context_tokens().map(|tokens| (tokens, through));
             }
         }
+    }
+
+    /// Replaces each message `edit` returns another for. The count still covers
+    /// what was there, until the next reply's usage.
+    pub fn edit(&mut self, mut edit: impl FnMut(&Message) -> Option<Message>) {
+        self.conversation
+            .edit_each(Author::plugin("koharu"), |entry| edit(entry.message));
     }
 
     /// Compacts if a request that goes on with `next` wouldn't leave the model's
@@ -167,6 +174,9 @@ pub fn compaction(spec: &ModelSpec) -> CompactionSettings {
     settings
 }
 
+/// What a summary keeps for a long task to go on rather than start again.
+const KEEP: &str = "Quote the user's current request and any later corrections to it word for word. List what is finished, what remains and what to do next, by the names and page numbers used in the conversation.";
+
 /// What `plan` summarizes, in one call, the earlier part of a turn it splits
 /// included.
 async fn summarize(
@@ -182,7 +192,7 @@ async fn summarize(
         .cloned()
         .collect();
     let previous = plan.previous.as_ref();
-    let request = summary_request(&older, (previous, ""), spec, reasoning, None)?;
+    let request = summary_request(&older, (previous, KEEP), spec, reasoning, None)?;
     let response = model.stream(request)?.finish().await?;
     Ok(SummaryState {
         summary: summary_text(&response, "the summary")?,

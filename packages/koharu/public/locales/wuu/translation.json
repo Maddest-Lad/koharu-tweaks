@@ -638,6 +638,7 @@
         "insertManga": "插入漫画英译提示词",
         "reasoning": "推理",
         "reasoningDescription": "翻译个辰光用模型推理。",
+        "reasoningLimited": "每页顶多 3,000 个 token",
         "targetLanguageDescription": "选译文要用个目标语言。",
         "vision": "视觉",
         "visionDescription": "翻译个辰光，也拿页面图像输入畀 LLM。"
