@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context as _, Result, bail, ensure};
 use indexmap::IndexSet;
 use koharu_pipeline::Translations;
-use koharu_scene::{Content, Created, LayerId, PageChanges, PageId, Project, ProjectId, Query};
+use koharu_renderer::Renderer;
+use koharu_scene::{
+    Content, Created, Fit, Frame, LayerId, PageChanges, PageId, PathFit, Project, ProjectId, Query,
+};
 use rig_core::{
     completion::ToolAnnotations,
     tool::{Tool, ToolContext, ToolExecutionError},
@@ -329,6 +332,16 @@ impl Task {
                     }
                     value["task"]["progress"] = progress;
                 }
+                if self.fluency.is_none() {
+                    let (visited, unmarked) = self.visited(scene, translations)?;
+                    if !visited.is_empty() {
+                        value["task"]["visited"] = json!(visited);
+                    }
+                    if !unmarked.is_empty() {
+                        value["task"]["left_unmarked"] = json!(unmarked);
+                        value["task"]["reminder"] = "You moved on from the pages in left_unmarked. Use mark_reviewed now for those you finished.".into();
+                    }
+                }
                 let project = value.as_object_mut().context("expected a project")?;
                 project.remove("id");
                 if self.fluency.is_some() {
@@ -348,6 +361,7 @@ impl Task {
                 }
             }
             Query::GetPage { page } => {
+                self.visit(*page);
                 value["id"] = self.page(*page)?.into();
                 for layer in value["layers"].as_array_mut().context("expected layers")? {
                     self.tree(scene, layer, translations)?;
@@ -444,6 +458,62 @@ impl Task {
         Ok(result)
     }
 
+    /// How the texts among `layers` came out, which a picture shows less
+    /// exactly: a hyphen in the art looks like one in the lettering. More
+    /// than a dozen tell only of those with a problem.
+    pub(crate) fn lettered(
+        &self,
+        scene: &Project,
+        renderer: &Renderer,
+        layers: &BTreeSet<LayerId>,
+    ) -> Result<Option<Value>> {
+        const ALL: usize = 12;
+        let mut rows = serde_json::Map::new();
+        for &id in layers {
+            let Ok(layer) = scene.layer(id) else {
+                continue;
+            };
+            let text = match &layer.content {
+                Content::Block(block) => block.translation.as_ref(),
+                Content::Text(text) => Some(&**text),
+                _ => None,
+            };
+            let Some(text) = text else { continue };
+            let content = text.content.text();
+            if content.is_empty() {
+                continue;
+            }
+            let lettering = renderer.lettering(scene, id, text)?;
+            let laid = lettering.resolved();
+            if layers.len() > ALL && !laid.overflowed && laid.hyphens.is_empty() {
+                continue;
+            }
+            let lines: Vec<_> = (0..lettering.lines())
+                .filter_map(|line| content.get(lettering.line_text(line)))
+                .map(str::trim)
+                .collect();
+            let size = laid.runs.iter().map(|run| run.size).fold(0.0, f32::max);
+            let mut row = json!({
+                "lines": lines,
+                "size": (size * 10.0).round() / 10.0,
+                "hyphens_added": laid.hyphens.len(),
+                "overflows": laid.overflowed,
+            });
+            if matches!(
+                text.frame,
+                Frame::Box { fit: Fit::Best, .. }
+                    | Frame::Path {
+                        fit: PathFit::Best,
+                        ..
+                    }
+            ) {
+                row["size_set_by"] = "frame".into();
+            }
+            rows.insert(self.layer(id)?, row);
+        }
+        Ok((!rows.is_empty()).then_some(Value::Object(rows)))
+    }
+
     pub(crate) fn updates(
         &mut self,
         run: koharu_pipeline::RunId,
@@ -517,9 +587,9 @@ impl<T: Tool<Error = ToolExecutionError>> Tool for Panel<T> {
 
     fn description(&self) -> String {
         match T::NAME {
-            "get_page"=>"Page, scan and nested layers in reading order. Use get_layer for paths and masks.".into(),
+            "get_page"=>"Page, scan and nested layers in reading order, with drawn text under lettering. Use get_layer for paths and masks.".into(),
             "get_layer"=>"Full layer and children.".into(),
-            "edit"=>"Apply all ops as one undo step or none. Returns changes.".into(),
+            "edit"=>"Apply all ops as one undo step or none. Returns changes and drawn text under lettering. If size_set_by is frame, change the frame or fit, not the size.".into(),
             "run"=>"Run stages in the background, replacing their prior output. Returns a run ID for wait.".into(),
             "wait" => "Wait up to 30 seconds for new events, status and failures.".into(),
             "unload"=>"Release idle pipeline models after current GPU work.".into(),

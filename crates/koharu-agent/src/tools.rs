@@ -195,6 +195,16 @@ impl Tools {
             let mut task = task.lock();
             task.observe(&scene)?;
             task.answer(&scene, &query, &mut answer, &translations)?;
+            // A page whose text can't be laid out is still read.
+            if let Query::GetPage { page } = query
+                && let Ok(Some(rows)) = task.lettered(
+                    &scene,
+                    &self.renderer,
+                    &scene.story(page)?.into_iter().collect(),
+                )
+            {
+                answer["lettering"] = rows;
+            }
         }
         Ok(answer)
     }
@@ -217,7 +227,13 @@ impl Tools {
             let (_, receipt) = session
                 .apply_with(edit, |scene, pages, layers, created| {
                     next.observe(scene)?;
-                    let result = next.change(&before, scene, pages, layers, created)?;
+                    let mut result = next.change(&before, scene, pages, layers, created)?;
+                    // A text that can't be laid out is still edited.
+                    if next.fluency.is_none()
+                        && let Ok(Some(rows)) = next.lettered(scene, &self.renderer, layers)
+                    {
+                        result["lettering"] = rows;
+                    }
                     if let Some(save) = &self.journal {
                         save(scene, pages, &next, &result)?;
                     }
@@ -580,7 +596,11 @@ impl Tool for View {
                     .ok_or_else(|| failed("the page has no scan"))?
                     .cropped();
             }
-            seen(&frame.rasterize_rect(area.expand()).map_err(failed)?)
+            let jpeg = seen(&frame.rasterize_rect(area.expand()).map_err(failed)?)?;
+            if let Some(task) = &tools.task {
+                task.lock().visit(args.page);
+            }
+            Ok::<_, ToolExecutionError>(jpeg)
         })
         .await
         .map_err(failed)??;
@@ -1190,7 +1210,7 @@ mod tests {
         let edit = |layer: &str| json!({"label":"SFX","ops":[{"op":"set_text","layer":layer,"text":"*Pff*"}]});
         assert!(Panel(Edit).call(&mut ctx, edit("b3")).await.is_err());
         let change = Panel(Edit).call(&mut ctx, edit("b2")).await.unwrap();
-        assert_eq!(change, json!({"changed":["b2"]}));
+        assert_eq!(change["changed"], json!(["b2"]));
     }
 
     #[tokio::test]
@@ -1322,7 +1342,10 @@ mod tests {
         let edit =
             json!({"label":"Polish","ops":[{"op":"set_text","layer":"b1","text":"Hold on!"}]});
         let change = Panel(Edit).call(&mut ctx, edit.clone()).await.unwrap();
-        assert_eq!(change, json!({"changed":["b1"]}));
+        assert_eq!(change["changed"], json!(["b1"]));
+        let lettering = &change["lettering"]["b1"];
+        assert_eq!(lettering["lines"], json!(["Hold on!"]), "{change}");
+        assert_eq!(lettering["hyphens_added"], 0);
         let noop = Panel(Edit).call(&mut ctx, edit).await.unwrap();
         assert_eq!(noop, json!({"noop":true}));
         let style = json!({"label":"style","ops":[{"op":"update_meta","patch":{

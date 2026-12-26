@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, ensure};
+use indexmap::IndexSet;
 use koharu_pipeline::Translations;
 use koharu_scene::{Hash, LayerId, PageChanges, PageId, Project};
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
@@ -22,6 +23,10 @@ pub(super) struct Review {
     pub(super) delivered: BTreeMap<PageId, Hash>,
     reviewed: BTreeSet<PageId>,
     confirmed: BTreeMap<LayerId, Hash>,
+    /// The pages looked at closely or edited since the user last wrote, the
+    /// latest last.
+    #[serde(default)]
+    visited: IndexSet<PageId>,
 }
 
 #[derive(Default, Debug, Serialize, specta::Type)]
@@ -118,6 +123,44 @@ impl Task {
         Ok(pages)
     }
 
+    pub(crate) fn visit(&mut self, page: PageId) {
+        self.review.visited.shift_remove(&page);
+        self.review.visited.insert(page);
+    }
+
+    pub(super) fn revisit(&mut self) {
+        self.review.visited.clear();
+    }
+
+    /// The pages visited for this request, and those of them the agent has
+    /// left without marking though it could.
+    pub(super) fn visited(
+        &self,
+        scene: &Project,
+        translations: &Translations,
+    ) -> Result<(Ranges, Ranges)> {
+        /// A model works on up to two pages at a time.
+        const CURRENT: usize = 2;
+        let visited = &self.review.visited;
+        let left = visited.len().saturating_sub(CURRENT);
+        let (mut all, mut unmarked) = (Ranges::new(), Ranges::new());
+        for (index, page) in scene.pages().enumerate() {
+            let Some(at) = visited.get_index_of(&page.id) else {
+                continue;
+            };
+            extend(&mut all, index + 1);
+            if at < left
+                && !self.review.reviewed.contains(&page.id)
+                && self.guard.scope.includes(page.id)
+                && self.current_read(scene, page.id)?
+                && self.blocker(scene, translations, page.id)?.is_none()
+            {
+                extend(&mut unmarked, index + 1);
+            }
+        }
+        Ok((all, unmarked))
+    }
+
     pub(super) fn reconsider(&mut self, scene: &Project, ranges: &Ranges) -> Result<()> {
         for id in self.positions(scene, ranges)? {
             self.review.reviewed.remove(&id);
@@ -166,6 +209,11 @@ impl Task {
                 self.problems.remove(id);
             } else {
                 self.review.confirmed.remove(id);
+            }
+        }
+        for id in layers {
+            if let Ok((page, _)) = scene.parent(*id) {
+                self.visit(page.id);
             }
         }
         for &page in &pages.changed {
@@ -402,6 +450,30 @@ mod tests {
             task.mark(&scene, &jobs, &range).unwrap();
             assert_eq!(task.fluency.as_ref().unwrap().turn.pressure(), expected);
         }
+    }
+
+    #[test]
+    fn pages_left_unmarked_are_told_until_marked_or_a_new_request() {
+        let (_dir, session) = chapter();
+        let scene = session.project();
+        let jobs = Translations::default();
+        let mut task = Task::default();
+        task.begin(&scene, crate::Selection::default()).unwrap();
+        task.texts(&session, &jobs, Read::All {}, BUDGET).unwrap();
+        let ids: Vec<PageId> = scene.pages().map(|page| page.id).collect();
+        for &page in &ids[..5] {
+            task.visit(page);
+        }
+        // Whether a page was marked or not, a run that lost its history can
+        // tell where it got to.
+        let told = |task: &Task| task.visited(&scene, &jobs).unwrap();
+        assert_eq!(told(&task), (vec![(1, 5)], vec![(1, 3)]));
+        task.mark(&scene, &jobs, &vec![(1, 2)]).unwrap();
+        assert_eq!(told(&task), (vec![(1, 5)], vec![(3, 3)]));
+        task.visit(ids[2]);
+        assert_eq!(told(&task).1, vec![(4, 4)]);
+        task.begin(&scene, crate::Selection::default()).unwrap();
+        assert_eq!(told(&task), (vec![], vec![]));
     }
 
     #[tokio::test]
